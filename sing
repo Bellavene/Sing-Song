@@ -37,8 +37,8 @@ DEFAULT_CONFIG = {
     "servers": [
         {
             "api": "http://127.0.0.1:444",
-            "secret": "urDDR6QMN9hTKpj8Ld",
-            "tab_name": "<b>A1</b>"
+            "secret": "",
+            "tab_name": "Lo"
         }
     ],
     "geo_country_code": "RU",
