@@ -107,6 +107,8 @@ SCROLL_OFFSET = 0
 AUTO_FOLLOW_MODE = "top"  # "top" or "none"
 VIEW_MODE = "all"  # "all" (servers merged) or a server index (TAB cycles)
 NEEDS_REDRAW = True
+LAST_REDRAW_TIME = 0.0
+MIN_BG_REDRAW_INTERVAL = 0.10  # Throttle background WebSocket/polling redraws to ~10 FPS
 LAST_TERMINAL_TITLE = None
 
 # GEO ("Catch") View State (plain dict without unbounded cache)
@@ -143,6 +145,10 @@ GEO_READER = None
 ASN_READER = None
 GEO_LOAD_ERROR = None
 GEO_RELOAD_LOCK = threading.Lock()
+
+# Small bounded lookup cache for MMDB results (cleared on DB reload)
+GEO_LOOKUP_CACHE = {}
+GEO_LOOKUP_CACHE_MAX = 2048
 
 GEOIP_UPDATE_INTERVAL = 3 * 86400
 GEOIP_DB_FILES = {
@@ -224,6 +230,7 @@ def close_geo_readers():
             except Exception:
                 pass
             ASN_READER = None
+        GEO_LOOKUP_CACHE.clear()
 
 
 def init_geo_readers():
@@ -264,6 +271,7 @@ def init_geo_readers():
         GEO_READER = new_geo
         ASN_READER = new_asn
         GEO_LOAD_ERROR = "; ".join(errors) if errors else None
+        GEO_LOOKUP_CACHE.clear()
 
     for reader in (old_geo, old_asn):
         if reader is not None:
@@ -337,11 +345,14 @@ def lookup_geo(target, allow_dns=False):
         res["error"] = None
         return res
 
-    try:
-        with GEO_RELOAD_LOCK:
-            geo_reader = GEO_READER
-            asn_reader = ASN_READER
+    with GEO_RELOAD_LOCK:
+        cached = GEO_LOOKUP_CACHE.get(query_ip)
+        if cached is not None:
+            return dict(cached)
+        geo_reader = GEO_READER
+        asn_reader = ASN_READER
 
+    try:
         if geo_reader:
             cdata = geo_reader.get(query_ip) or {}
             country = (cdata.get("country") or {}).get("iso_code") \
@@ -360,6 +371,11 @@ def lookup_geo(target, allow_dns=False):
         res["error"] = None
     except Exception as e:
         res["error"] = str(e)
+
+    with GEO_RELOAD_LOCK:
+        if len(GEO_LOOKUP_CACHE) >= GEO_LOOKUP_CACHE_MAX:
+            GEO_LOOKUP_CACHE.clear()
+        GEO_LOOKUP_CACHE[query_ip] = dict(res)
 
     return res
 
@@ -502,8 +518,10 @@ def proxies_polling_loop(server):
                     if ptype in ("selector", "urltest"):
                         groups.append((name, str(info.get("now", "-"))))
         with CONNECTIONS_LOCK:
+            changed = server["proxies"] != groups
             server["proxies"] = groups
-        mark_redraw()
+        if changed:
+            mark_redraw()
         time.sleep(5)
 
 
@@ -762,11 +780,12 @@ def background_websocket_loop(server):
                 server["ws_connected"] = True
                 server["error"] = None
             backoff = 2
+            sync_terminal_title()
             mark_redraw()
 
             while True:
                 if IS_PAUSED:
-                    time.sleep(0.2)
+                    time.sleep(0.25)
                     continue
 
                 message = ws.recv()
@@ -782,6 +801,7 @@ def background_websocket_loop(server):
                 server["alive"] = False
                 server["ws_connected"] = False
                 server["error"] = f"HTTP {e.status_code}"
+            sync_terminal_title()
             mark_redraw()
             time.sleep(backoff)
             backoff = min(15, backoff * 2)
@@ -790,6 +810,7 @@ def background_websocket_loop(server):
                 server["alive"] = False
                 server["ws_connected"] = False
                 server["error"] = f"{type(e).__name__}: {e}"
+            sync_terminal_title()
             mark_redraw()
             time.sleep(backoff)
             backoff = min(15, backoff * 2)
@@ -967,7 +988,7 @@ def draw_main_interface(stdscr):
             "asn": ip_info.get("isp", "-"),
             "raw_up": c.get("upload", 0),
             "raw_down": c.get("download", 0),
-            "raw_dip": target_key,
+            "is_geo": ip_info.get("country") == GEO_COUNTRY_CODE,
             "raw_is_closed": c.get("_is_closed", False),
         })
 
@@ -982,8 +1003,7 @@ def draw_main_interface(stdscr):
     for screen_y, row in enumerate(table_data):
         actual_idx = scroll_off + screen_y
 
-        dip_info = lookup_geo(row["raw_dip"], allow_dns=False)
-        is_geo = isinstance(dip_info, dict) and dip_info.get("country") == GEO_COUNTRY_CODE
+        is_geo = row["is_geo"]
         is_dead = row["raw_up"] == 0 or row["raw_down"] == 0
         is_closed = row["raw_is_closed"]
 
@@ -1154,7 +1174,7 @@ def update_selection_id(conns):
 
 
 def draw_ui(stdscr):
-    global SORT_BY, FILTER_QUERY, IS_PAUSED, IPINFO_STATUS_MSG, NEEDS_REDRAW
+    global SORT_BY, FILTER_QUERY, IS_PAUSED, IPINFO_STATUS_MSG, NEEDS_REDRAW, LAST_REDRAW_TIME
     global SELECTED_ROW, SCROLL_OFFSET, MODAL_DATA, MODAL_WIN, AUTO_FOLLOW_MODE, SELECTED_CONN_ID
     global IN_GEO_VIEW, GEO_SELECTED_ROW, GEO_SCROLL_OFFSET, GEO_SELECTED_CONN_ID
     global VIEW_MODE
@@ -1162,7 +1182,7 @@ def draw_ui(stdscr):
     curses.use_default_colors()
     curses.curs_set(0)
     stdscr.nodelay(True)
-    stdscr.timeout(150)
+    stdscr.timeout(100)
 
     curses.init_pair(CP_ERROR, curses.COLOR_RED, -1)
     curses.init_pair(CP_GREEN, curses.COLOR_GREEN, -1)
@@ -1184,9 +1204,9 @@ def draw_ui(stdscr):
     try:
         while True:
             clear_expired_status_msg()
-            sync_terminal_title()
             key = stdscr.getch()
-            if key != -1:
+            input_received = key != -1
+            if input_received:
                 NEEDS_REDRAW = True
 
             with MODAL_LOCK:
@@ -1198,6 +1218,7 @@ def draw_ui(stdscr):
                     draw_main_interface(stdscr)
                     stdscr.refresh()
                     modal_active_last_frame = True
+                    LAST_REDRAW_TIME = time.monotonic()
 
                 if key in [27, ord("q"), ord("Q"), curses.KEY_ENTER, 10, 13]:
                     with MODAL_LOCK:
@@ -1207,9 +1228,11 @@ def draw_ui(stdscr):
                     NEEDS_REDRAW = True
                     continue
 
-                if NEEDS_REDRAW:
+                now_m = time.monotonic()
+                if NEEDS_REDRAW and (input_received or (now_m - LAST_REDRAW_TIME) >= MIN_BG_REDRAW_INTERVAL):
                     draw_modal_overlay(stdscr)
                     NEEDS_REDRAW = False
+                    LAST_REDRAW_TIME = now_m
                 continue
 
             modal_active_last_frame = False
@@ -1372,12 +1395,15 @@ def draw_ui(stdscr):
                                 GEO_CONNECTIONS_CACHE.pop(key_pair, None)
                             if GEO_SELECTED_ROW >= len(GEO_CONNECTIONS_CACHE):
                                 GEO_SELECTED_ROW = max(0, len(GEO_CONNECTIONS_CACHE) - 1)
+                            mark_redraw()
 
-            if NEEDS_REDRAW:
+            now_m = time.monotonic()
+            if NEEDS_REDRAW and (input_received or (now_m - LAST_REDRAW_TIME) >= MIN_BG_REDRAW_INTERVAL):
                 stdscr.erase()
                 draw_main_interface(stdscr)
                 stdscr.refresh()
                 NEEDS_REDRAW = False
+                LAST_REDRAW_TIME = now_m
     finally:
         close_geo_readers()
 
