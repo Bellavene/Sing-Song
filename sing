@@ -37,8 +37,8 @@ DEFAULT_CONFIG = {
     "servers": [
         {
             "api": "http://127.0.0.1:444",
-            "secret": "",
-            "tab_name": "Lo"
+            "secret": "urDDR6QMN9hTKpj8Ld",
+            "tab_name": "<b>A1</b>"
         }
     ],
     "geo_country_code": "RU",
@@ -92,21 +92,22 @@ CP_GREEN = 2
 CP_MAGENTA = 3
 CP_GEO = 4
 CP_YELLOW = 5
-CP_SEL = 6
-CP_SEL_DEAD = 7
 CP_CLOSED = 9
 
 # State Variables
 SORT_BY = "end"  # "end", "sip", "dport", "upload", "download"
 FILTER_QUERY = ""
-CHECK_GEO_IPS = True  # Local MMDB lookups on/off (toggled with 'r')
+CHECK_GEO_IPS = True  # Local MMDB lookups enabled
 IS_PAUSED = False
 IPINFO_STATUS_MSG = ""
+IPINFO_STATUS_EXPIRES = 0.0
 SELECTED_ROW = 0
 SELECTED_CONN_ID = None  # (server_idx, conn_id) unique tracker
 SCROLL_OFFSET = 0
-AUTO_FOLLOW_MODE = "top"  # "top", "bottom", or "none"
+AUTO_FOLLOW_MODE = "top"  # "top" or "none"
 VIEW_MODE = "all"  # "all" (servers merged) or a server index (TAB cycles)
+NEEDS_REDRAW = True
+LAST_TERMINAL_TITLE = None
 
 # GEO ("Catch") View State (plain dict without unbounded cache)
 IN_GEO_VIEW = False
@@ -125,6 +126,7 @@ MODAL_WIN = None
 for _i, _s in enumerate(SERVERS):
     _s["idx"] = _i
     _s["alive"] = False
+    _s["ws_connected"] = False
     _s["error"] = None
     _s["conns"] = []
     _s["proxies"] = []
@@ -153,6 +155,26 @@ GEOIP_DB_FILES = {
         "url": "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-ASN.mmdb",
     },
 }
+
+
+def mark_redraw():
+    global NEEDS_REDRAW
+    NEEDS_REDRAW = True
+
+
+def set_status_msg(msg, duration=3.0):
+    global IPINFO_STATUS_MSG, IPINFO_STATUS_EXPIRES
+    IPINFO_STATUS_MSG = msg
+    IPINFO_STATUS_EXPIRES = time.monotonic() + duration if msg else 0.0
+    mark_redraw()
+
+
+def clear_expired_status_msg():
+    global IPINFO_STATUS_MSG, IPINFO_STATUS_EXPIRES
+    if IPINFO_STATUS_MSG and IPINFO_STATUS_EXPIRES and time.monotonic() >= IPINFO_STATUS_EXPIRES:
+        IPINFO_STATUS_MSG = ""
+        IPINFO_STATUS_EXPIRES = 0.0
+        mark_redraw()
 
 
 def geo_db_path(kind):
@@ -187,6 +209,23 @@ def geo_db_needs_update(path):
         return True
 
 
+def close_geo_readers():
+    global GEO_READER, ASN_READER
+    with GEO_RELOAD_LOCK:
+        if GEO_READER is not None:
+            try:
+                GEO_READER.close()
+            except Exception:
+                pass
+            GEO_READER = None
+        if ASN_READER is not None:
+            try:
+                ASN_READER.close()
+            except Exception:
+                pass
+            ASN_READER = None
+
+
 def init_geo_readers():
     global GEO_READER, ASN_READER, GEO_LOAD_ERROR
     errors = []
@@ -201,9 +240,12 @@ def init_geo_readers():
             except Exception as e:
                 errors.append(f"{kind} db download failed: {e}")
 
+    new_geo = None
+    new_asn = None
+
     if os.path.exists(cpath):
         try:
-            GEO_READER = maxminddb.open_database(cpath)
+            new_geo = maxminddb.open_database(cpath)
         except Exception as e:
             errors.append(f"country db: {e}")
     else:
@@ -211,13 +253,24 @@ def init_geo_readers():
 
     if os.path.exists(apath):
         try:
-            ASN_READER = maxminddb.open_database(apath)
+            new_asn = maxminddb.open_database(apath)
         except Exception as e:
             errors.append(f"asn db: {e}")
     else:
         errors.append(f"asn db not found: {apath}")
 
-    GEO_LOAD_ERROR = "; ".join(errors) if errors else None
+    with GEO_RELOAD_LOCK:
+        old_geo, old_asn = GEO_READER, ASN_READER
+        GEO_READER = new_geo
+        ASN_READER = new_asn
+        GEO_LOAD_ERROR = "; ".join(errors) if errors else None
+
+    for reader in (old_geo, old_asn):
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception:
+                pass
 
 
 def geo_db_updater_loop():
@@ -235,10 +288,12 @@ def geo_db_updater_loop():
             if changed:
                 with GEO_RELOAD_LOCK:
                     GEO_LOAD_ERROR = None
-                    init_geo_readers()
+                init_geo_readers()
+                mark_redraw()
         except Exception as e:
             with GEO_RELOAD_LOCK:
                 GEO_LOAD_ERROR = f"Geo DB download failed: {e}"
+            mark_redraw()
 
 
 def is_valid_ip(target):
@@ -255,27 +310,40 @@ def is_valid_ip(target):
             return False
 
 
-def lookup_geo(target):
+def lookup_geo(target, allow_dns=False):
     if not target or target in ["-", "127.0.0.1", "::1"]:
         return {"ip": target or "-", "error": "Invalid / Local Target"}
 
     query_ip = target
     query_host = None
     if not is_valid_ip(target):
-        try:
-            query_ip = socket.gethostbyname(target)
-            query_host = target
-        except Exception:
-            query_host = target
+        query_host = target
+        if allow_dns:
+            try:
+                query_ip = socket.gethostbyname(target)
+            except Exception:
+                query_ip = None
+        else:
+            query_ip = None
 
-    res = {"ip": query_ip if is_valid_ip(query_ip) else target, "host": query_host}
+    res = {"ip": query_ip if (query_ip and is_valid_ip(query_ip)) else target, "host": query_host}
     if GEO_LOAD_ERROR and not GEO_READER:
         res["error"] = f"Geo DB: {GEO_LOAD_ERROR}"
         return res
 
+    if not query_ip or not is_valid_ip(query_ip):
+        res["country"] = "-"
+        res["isp"] = "-"
+        res["error"] = None
+        return res
+
     try:
-        if GEO_READER:
-            cdata = GEO_READER.get(query_ip) or {}
+        with GEO_RELOAD_LOCK:
+            geo_reader = GEO_READER
+            asn_reader = ASN_READER
+
+        if geo_reader:
+            cdata = geo_reader.get(query_ip) or {}
             country = (cdata.get("country") or {}).get("iso_code") \
                 or (cdata.get("registered_country") or {}).get("iso_code") \
                 or (cdata.get("continent") or {}).get("code") or "-"
@@ -283,8 +351,8 @@ def lookup_geo(target):
         else:
             res["country"] = "-"
 
-        if ASN_READER:
-            adata = ASN_READER.get(query_ip) or {}
+        if asn_reader:
+            adata = asn_reader.get(query_ip) or {}
             res["isp"] = adata.get("autonomous_system_organization") \
                 or adata.get("isp") or "-"
         else:
@@ -312,16 +380,18 @@ def sni_mismatch_check(conn, server_idx):
             return
         if host_ip == dip:
             return
-        host_info = lookup_geo(host_ip)
-        dip_info = lookup_geo(dip)
+        host_info = lookup_geo(host_ip, allow_dns=False)
+        dip_info = lookup_geo(dip, allow_dns=False)
         isp_h = host_info.get("isp")
         isp_d = dip_info.get("isp")
-        if (server_idx, cid) in GEO_CONNECTIONS_CACHE:
-            return
-        if isp_h and isp_d and isp_h != "-" and isp_d != "-" and isp_h != isp_d:
-            flagged = dict(conn)
-            flagged["_sni_suspicious"] = True
-            GEO_CONNECTIONS_CACHE[(server_idx, cid)] = flagged
+        with CONNECTIONS_LOCK:
+            if (server_idx, cid) in GEO_CONNECTIONS_CACHE:
+                return
+            if isp_h and isp_d and isp_h != "-" and isp_d != "-" and isp_h != isp_d:
+                flagged = dict(conn)
+                flagged["_sni_suspicious"] = True
+                GEO_CONNECTIONS_CACHE[(server_idx, cid)] = flagged
+                mark_redraw()
     except Exception:
         pass
 
@@ -338,22 +408,35 @@ def open_geo_modal(sip, dip, host=None):
             "s_data": {"ip": sip or "-", "loading": True},
             "d_data": {"ip": target or "-", "loading": True},
         }
+    mark_redraw()
 
     def worker():
-        s_res = lookup_geo(sip)
-        d_res = lookup_geo(target)
+        s_res = lookup_geo(sip, allow_dns=True)
+        d_res = lookup_geo(target, allow_dns=True)
         with MODAL_LOCK:
             if MODAL_DATA:
                 MODAL_DATA["s_data"] = s_res
                 MODAL_DATA["d_data"] = d_res
+        mark_redraw()
 
     thread_pool.submit(worker)
 
 
 def set_terminal_title(title):
-    if title:
+    global LAST_TERMINAL_TITLE
+    if title and title != LAST_TERMINAL_TITLE:
         sys.stdout.write(f"\033]0;{title}\007")
         sys.stdout.flush()
+        LAST_TERMINAL_TITLE = title
+
+
+def sync_terminal_title():
+    if len(SERVERS) <= 1:
+        set_terminal_title("sing")
+    else:
+        with CONNECTIONS_LOCK:
+            connected_count = sum(1 for s in SERVERS if s.get("alive"))
+        set_terminal_title(str(connected_count))
 
 
 def get_clipboard_cmd():
@@ -371,7 +454,7 @@ def copy_to_clipboard(text):
     if not CLIPBOARD_CMD or not text:
         return False
     try:
-        proc = subprocess.Popen(CLIPBOARD_CMD, shell=True, stdin=subprocess.PIPE)
+        proc = subprocess.Popen(CLIPBOARD_CMD.split(), shell=False, stdin=subprocess.PIPE)
         proc.communicate(input=text.encode("utf-8"))
         return True
     except Exception:
@@ -379,7 +462,7 @@ def copy_to_clipboard(text):
 
 
 def api_request(server, path, method="GET"):
-    url = f"{server['api']}/{path.lstrip('/')}"
+    url = f"{server['api'].rstrip('/')}/{path.lstrip('/')}"
     headers = {}
     if server.get("secret"):
         headers["Authorization"] = f"Bearer {server['secret']}"
@@ -397,6 +480,14 @@ def api_request(server, path, method="GET"):
     return None
 
 
+def kill_connection_worker(server, conn_id, row_num):
+    ok = api_request(server, f"connections/{conn_id}", "DELETE")
+    if ok:
+        set_status_msg(f"Killed #{row_num}")
+    else:
+        set_status_msg(f"Kill failed #{row_num}")
+
+
 def proxies_polling_loop(server):
     while True:
         data = api_request(server, "proxies", "GET")
@@ -410,7 +501,9 @@ def proxies_polling_loop(server):
                     ptype = str(info.get("type", "")).lower()
                     if ptype in ("selector", "urltest"):
                         groups.append((name, str(info.get("now", "-"))))
-        server["proxies"] = groups
+        with CONNECTIONS_LOCK:
+            server["proxies"] = groups
+        mark_redraw()
         time.sleep(5)
 
 
@@ -438,6 +531,18 @@ def parse_time(t):
         return " "
     t_str = str(t)
     return t_str.split("T")[1][:8] if "T" in t_str else " "
+
+
+def get_active_connections():
+    """Return a snapshot list of connections matching the current view mode."""
+    with CONNECTIONS_LOCK:
+        if IN_GEO_VIEW:
+            conns = list(GEO_CONNECTIONS_CACHE.values())
+            conns.sort(key=lambda x: str(x.get("start", "") or ""), reverse=True)
+            return conns, API_ERROR
+        if VIEW_MODE == "all":
+            return list(LATEST_CONNECTIONS), API_ERROR
+        return [c for c in LATEST_CONNECTIONS if c.get("_server") == VIEW_MODE], API_ERROR
 
 
 def process_connections_payload(raw_conns, server):
@@ -537,17 +642,19 @@ def process_connections_payload(raw_conns, server):
         dip = str(meta.get("destinationIP") or "-")
         host = str(meta.get("host") or "-")
         target_key = dip if dip != "-" else host
-        if target_key and CHECK_GEO_IPS:
-            ip_info = lookup_geo(target_key)
+        if target_key and CHECK_GEO_IPS and is_valid_ip(target_key):
+            ip_info = lookup_geo(target_key, allow_dns=False)
             if isinstance(ip_info, dict) and ip_info.get("country") == GEO_COUNTRY_CODE:
                 cid = c.get("id")
                 if cid:
-                    GEO_CONNECTIONS_CACHE[(server_idx, cid)] = c
+                    with CONNECTIONS_LOCK:
+                        GEO_CONNECTIONS_CACHE[(server_idx, cid)] = c
 
         if CHECK_GEO_IPS and ASN_READER:
             thread_pool.submit(sni_mismatch_check, c, server_idx)
 
-    server["conns"] = processed
+    with CONNECTIONS_LOCK:
+        server["conns"] = processed
     merge_connections()
 
 
@@ -573,8 +680,6 @@ def merge_connections():
         except Exception:
             pass
 
-        new_len = len(merged)
-
         if VIEW_MODE == "all":
             view = merged
         else:
@@ -598,9 +703,6 @@ def merge_connections():
                     SELECTED_ROW = min(SELECTED_ROW, view_len - 1)
                     if view_len > 0:
                         SELECTED_CONN_ID = (view[SELECTED_ROW].get("_server"), view[SELECTED_ROW].get("id"))
-        elif AUTO_FOLLOW_MODE == "bottom" and view_len > 0 and SORT_BY == "end":
-            SELECTED_ROW = view_len - 1
-            SELECTED_CONN_ID = (view[-1].get("_server"), view[-1].get("id"))
         elif SELECTED_CONN_ID and view:
             found_index = None
             for idx, item in enumerate(view):
@@ -618,6 +720,7 @@ def merge_connections():
 
         LATEST_CONNECTIONS = merged
         API_ERROR = None
+    mark_redraw()
 
 
 def background_websocket_loop(server):
@@ -626,13 +729,15 @@ def background_websocket_loop(server):
         raw_api = "http://" + raw_api
 
     parsed = urllib.parse.urlparse(raw_api)
-    host_port = parsed.netloc if parsed.netloc else parsed.path.split('/')[0]
+    host_port = parsed.netloc if parsed.netloc else parsed.path.split("/")[0]
+    base_path = parsed.path.rstrip("/") if parsed.netloc else ""
 
     scheme = "wss" if parsed.scheme in ["https", "wss"] else "ws"
-    ws_url = f"{scheme}://{host_port}/connections"
+    ws_url = f"{scheme}://{host_port}{base_path}/connections"
 
     if server.get("secret"):
-        ws_url += f"?secret={urllib.parse.quote(server['secret'])}"
+        sep = "&" if "?" in ws_url else "?"
+        ws_url += f"{sep}secret={urllib.parse.quote(server['secret'])}"
 
     headers = {
         "User-Agent": "Mozilla/5.0",
@@ -641,18 +746,23 @@ def background_websocket_loop(server):
     if server.get("secret"):
         headers["Authorization"] = f"Bearer {server['secret']}"
 
+    backoff = 2
     while True:
+        ws = None
         try:
             ws = websocket.create_connection(
                 ws_url,
                 header=headers,
                 timeout=5,
-                ping_interval=10,
-                ping_timeout=5
+                ping_interval=15,
+                ping_timeout=10,
             )
-            server["alive"] = True
-            server["error"] = None
-            threading.Thread(target=proxies_polling_loop, args=(server,), daemon=True).start()
+            with CONNECTIONS_LOCK:
+                server["alive"] = True
+                server["ws_connected"] = True
+                server["error"] = None
+            backoff = 2
+            mark_redraw()
 
             while True:
                 if IS_PAUSED:
@@ -668,13 +778,29 @@ def background_websocket_loop(server):
                     process_connections_payload(data["connections"], server)
 
         except websocket.WebSocketBadStatusException as e:
-            server["alive"] = False
-            server["error"] = f"HTTP {e.status_code}"
-            time.sleep(2)
+            with CONNECTIONS_LOCK:
+                server["alive"] = False
+                server["ws_connected"] = False
+                server["error"] = f"HTTP {e.status_code}"
+            mark_redraw()
+            time.sleep(backoff)
+            backoff = min(15, backoff * 2)
         except Exception as e:
-            server["alive"] = False
-            server["error"] = f"{type(e).__name__}: {str(e)}"
-            time.sleep(2)
+            with CONNECTIONS_LOCK:
+                server["alive"] = False
+                server["ws_connected"] = False
+                server["error"] = f"{type(e).__name__}: {e}"
+            mark_redraw()
+            time.sleep(backoff)
+            backoff = min(15, backoff * 2)
+        finally:
+            with CONNECTIONS_LOCK:
+                server["ws_connected"] = False
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
 
 
 def curses_prompt(stdscr, prompt_symbol):
@@ -697,6 +823,7 @@ def curses_prompt(stdscr, prompt_symbol):
     curses.noecho()
     curses.curs_set(0)
     stdscr.nodelay(True)
+    mark_redraw()
     return val
 
 
@@ -752,22 +879,23 @@ def draw_modal_overlay(stdscr):
         pass
 
 
+def get_col_base_style(col_key, row_color, is_dead):
+    if is_dead and col_key in {"dip", "host"}:
+        return curses.color_pair(CP_ERROR) | curses.A_BOLD
+    if col_key in {"dip", "host"}:
+        return curses.color_pair(CP_GREEN) | curses.A_BOLD
+    if col_key in {"count", "scc", "cc", "net", "srv", "asn"}:
+        return curses.color_pair(CP_MAGENTA) | curses.A_BOLD
+    return row_color | curses.A_BOLD
+
+
 def draw_main_interface(stdscr):
     global SELECTED_ROW, SCROLL_OFFSET, AUTO_FOLLOW_MODE, GEO_SELECTED_ROW, GEO_SCROLL_OFFSET
 
     h, w = stdscr.getmaxyx()
     max_visible_rows = max(1, h - 2)
 
-    with CONNECTIONS_LOCK:
-        if IN_GEO_VIEW:
-            conns = list(GEO_CONNECTIONS_CACHE.values())
-            conns.sort(key=lambda x: str(x.get("start", "") or ""), reverse=True)
-        else:
-            if VIEW_MODE == "all":
-                conns = list(LATEST_CONNECTIONS)
-            else:
-                conns = [c for c in LATEST_CONNECTIONS if c.get("_server") == VIEW_MODE]
-        err = API_ERROR
+    conns, err = get_active_connections()
 
     if err:
         stdscr.addstr(0, 0, err, curses.color_pair(CP_ERROR) | curses.A_BOLD)
@@ -788,15 +916,12 @@ def draw_main_interface(stdscr):
             SELECTED_ROW = sel_row
 
     if not IN_GEO_VIEW:
-        if AUTO_FOLLOW_MODE == "bottom" and len(conns) > 0 and SORT_BY == "end":
-            SCROLL_OFFSET = max(0, len(conns) - max_visible_rows)
-        else:
-            if SELECTED_ROW < SCROLL_OFFSET:
-                SCROLL_OFFSET = SELECTED_ROW
-            elif SELECTED_ROW >= SCROLL_OFFSET + max_visible_rows:
-                SCROLL_OFFSET = SELECTED_ROW - max_visible_rows + 1
+        if SELECTED_ROW < SCROLL_OFFSET:
+            SCROLL_OFFSET = SELECTED_ROW
+        elif SELECTED_ROW >= SCROLL_OFFSET + max_visible_rows:
+            SCROLL_OFFSET = SELECTED_ROW - max_visible_rows + 1
 
-        if SCROLL_OFFSET == 0 and AUTO_FOLLOW_MODE != "bottom":
+        if SCROLL_OFFSET == 0:
             AUTO_FOLLOW_MODE = "top"
         elif SCROLL_OFFSET > 0 and AUTO_FOLLOW_MODE == "top":
             AUTO_FOLLOW_MODE = "none"
@@ -808,19 +933,24 @@ def draw_main_interface(stdscr):
             GEO_SCROLL_OFFSET = GEO_SELECTED_ROW - max_visible_rows + 1
         scroll_off = GEO_SCROLL_OFFSET
 
+    cols = ["type", "sip", "scc", "count", "cc", "dip", "host", "dport", "up", "down", "time", "net", "asn"]
+    if VIEW_MODE == "all" and not IN_GEO_VIEW:
+        cols.insert(0, "srv")
+
+    visible_conns = conns[scroll_off: scroll_off + max_visible_rows]
     table_data = []
-    for i, c in enumerate(conns):
+    for i, c in enumerate(visible_conns):
         meta = c.get("metadata", {})
         sip = str(meta.get("sourceIP") or "-")
         dip = str(meta.get("destinationIP") or "-")
         host = str(meta.get("host") or "-")
         target_key = dip if dip != "-" else host
 
-        s_ip_info = lookup_geo(sip)
-        ip_info = lookup_geo(target_key)
+        s_ip_info = lookup_geo(sip, allow_dns=False)
+        ip_info = lookup_geo(target_key, allow_dns=False)
 
         table_data.append({
-            "num": str(i + 1),
+            "num": str(scroll_off + i + 1),
             "type": clean_type(meta.get("type")),
             "sip": sip,
             "srv": str(c.get("_server_name") or "-"),
@@ -841,26 +971,18 @@ def draw_main_interface(stdscr):
             "raw_is_closed": c.get("_is_closed", False),
         })
 
-    cols = ["type", "sip", "scc", "count", "cc", "dip", "host", "dport", "up", "down", "time", "net", "asn"]
-    if VIEW_MODE == "all":
-        cols.insert(4, "srv")
-    visible_rows = table_data[scroll_off: scroll_off + max_visible_rows]
-
     col_widths = {k: 0 for k in cols}
-    for row in visible_rows:
+    for row in table_data:
         for k in cols:
             col_widths[k] = max(col_widths[k], len(row[k]))
 
-    max_visible_count_len = max([len(r["count"]) for r in visible_rows], default=1)
+    max_visible_count_len = max([len(r["count"]) for r in table_data], default=1)
     col_widths["count"] = max_visible_count_len
 
-    MAGENTA_COL_KEYS = {"count", "scc", "cc", "net", "srv", "asn"}
-    GREEN_COL_KEYS = {"dip", "host"}
-
-    for screen_y, row in enumerate(visible_rows):
+    for screen_y, row in enumerate(table_data):
         actual_idx = scroll_off + screen_y
 
-        dip_info = lookup_geo(row["raw_dip"])
+        dip_info = lookup_geo(row["raw_dip"], allow_dns=False)
         is_geo = isinstance(dip_info, dict) and dip_info.get("country") == GEO_COUNTRY_CODE
         is_dead = row["raw_up"] == 0 or row["raw_down"] == 0
         is_closed = row["raw_is_closed"]
@@ -875,15 +997,14 @@ def draw_main_interface(stdscr):
 
         is_selected = (actual_idx == sel_row)
 
-        col_values = [
+        col_values = []
+        if VIEW_MODE == "all" and not IN_GEO_VIEW:
+            col_values.append(("srv", row["srv"].ljust(col_widths["srv"])))
+        col_values += [
             ("type", row["type"].ljust(col_widths["type"])),
             ("sip", row["sip"].rjust(col_widths["sip"])),
             ("scc", row["scc"].ljust(col_widths["scc"])),
             ("count", row["count"].rjust(col_widths["count"])),
-        ]
-        if VIEW_MODE == "all":
-            col_values.insert(4, ("srv", row["srv"].ljust(col_widths["srv"])))
-        col_values += [
             ("cc", row["cc"].ljust(col_widths["cc"])),
             ("dip", row["dip"].ljust(col_widths["dip"])),
             ("host", row["host"].ljust(col_widths["host"])),
@@ -895,23 +1016,14 @@ def draw_main_interface(stdscr):
             ("asn", row["asn"].ljust(col_widths["asn"])),
         ]
 
+        col_styles = [get_col_base_style(col_key, row_color, is_dead) for col_key, _ in col_values]
+
         curr_x = 0
-        for col_idx, (col_key, col_str) in enumerate(col_values):
+        for col_idx, ((_, col_str), base_style) in enumerate(zip(col_values, col_styles)):
             if curr_x >= w:
                 break
 
-            if is_selected:
-                selected_pair = curses.color_pair(CP_SEL_DEAD) if is_dead else curses.color_pair(CP_SEL)
-                cell_style = selected_pair | curses.A_BOLD
-            else:
-                if is_dead and col_key in GREEN_COL_KEYS:
-                    cell_style = curses.color_pair(CP_ERROR) | curses.A_BOLD
-                elif col_key in GREEN_COL_KEYS:
-                    cell_style = curses.color_pair(CP_GREEN) | curses.A_BOLD
-                elif col_key in MAGENTA_COL_KEYS:
-                    cell_style = curses.color_pair(CP_MAGENTA) | curses.A_BOLD
-                else:
-                    cell_style = row_color | curses.A_BOLD
+            cell_style = (base_style | curses.A_REVERSE) if is_selected else base_style
 
             chunk = col_str[: w - curr_x]
             try:
@@ -924,27 +1036,20 @@ def draw_main_interface(stdscr):
             if col_idx < len(col_values) - 1 and curr_x < w:
                 sep_str = "  "
                 sep = sep_str[: w - curr_x]
-                if is_selected:
-                    selected_pair = curses.color_pair(CP_SEL_DEAD) if is_dead else curses.color_pair(CP_SEL)
-                    sep_style = selected_pair | curses.A_BOLD
-                else:
-                    sep_style = row_color | curses.A_BOLD
+                next_base_style = col_styles[col_idx + 1]
+                sep_style = (next_base_style | curses.A_REVERSE) if is_selected else next_base_style
                 try:
                     stdscr.addstr(screen_y, curr_x, sep, sep_style)
                 except curses.error:
                     pass
                 curr_x += len(sep)
 
-        if is_selected:
-            selected_pair = curses.color_pair(CP_SEL_DEAD) if is_dead else curses.color_pair(CP_SEL)
+        if is_selected and col_styles:
+            last_style = col_styles[-1]
+            tail_style = last_style | curses.A_REVERSE
             try:
                 if curr_x < w:
-                    stdscr.addstr(screen_y, curr_x, " " * (w - curr_x), selected_pair | curses.A_BOLD)
-            except curses.error:
-                pass
-
-            try:
-                stdscr.chgat(screen_y, 0, w, selected_pair | curses.A_BOLD)
+                    stdscr.addstr(screen_y, curr_x, " " * (w - curr_x), tail_style)
             except curses.error:
                 pass
 
@@ -963,43 +1068,45 @@ def draw_main_interface(stdscr):
     status_items = []
     if IS_PAUSED:
         status_items.append(("PAUSED", curses.color_pair(CP_MAGENTA) | curses.A_BOLD))
+    elif IN_GEO_VIEW:
+        status_items.append(("CATCH", curses.color_pair(CP_MAGENTA) | curses.A_BOLD))
     else:
         status_items.append(("LIVE", curses.color_pair(CP_MAGENTA) | curses.A_BOLD))
-    if not IN_GEO_VIEW:
-        if AUTO_FOLLOW_MODE == "bottom" and SORT_BY == "end":
-            status_items.append(("FOLLOW", curses.color_pair(CP_MAGENTA) | curses.A_BOLD))
-        elif AUTO_FOLLOW_MODE == "top":
-            status_items.append(("TOP", curses.color_pair(CP_MAGENTA) | curses.A_BOLD))
-        if sort_icon:
-            status_items.append((sort_icon, curses.color_pair(CP_MAGENTA) | curses.A_BOLD))
 
-    for s in SERVERS:
-        if VIEW_MODE != "all" and s["idx"] == VIEW_MODE:
+    if not IN_GEO_VIEW and sort_icon:
+        status_items.append((sort_icon, curses.color_pair(CP_MAGENTA) | curses.A_BOLD))
+
+    with CONNECTIONS_LOCK:
+        server_badges = [
+            (s["idx"], s["tab_name"], s["alive"], s.get("ws_connected", False), list(s["proxies"]))
+            for s in SERVERS
+        ]
+
+    for idx, tab_name, alive, ws_connected, _ in server_badges:
+        if VIEW_MODE != "all" and idx == VIEW_MODE:
             color = curses.color_pair(CP_DEFAULT)
-        elif s["alive"]:
+        elif ws_connected:
+            color = curses.color_pair(CP_GREEN)
+        elif alive:
             color = curses.color_pair(CP_MAGENTA)
         else:
             color = curses.color_pair(CP_ERROR)
-        status_items.append((f"{s['tab_name']}", color | curses.A_BOLD))
+        status_items.append((f"{tab_name}", color | curses.A_BOLD))
 
-    for s in SERVERS:
-        if not s["alive"]:
+    for _, _, alive, _, proxies in server_badges:
+        if not alive:
             continue
-        for grp_name, now_out in s["proxies"]:
+        for grp_name, now_out in proxies:
             status_items.append(
                 (f"{grp_name}→{now_out}", curses.color_pair(CP_MAGENTA) | curses.A_BOLD)
             )
-
-    if CHECK_GEO_IPS:
-        status_items.append(("GEO", curses.color_pair(CP_MAGENTA) | curses.A_BOLD))
 
     with GEO_RELOAD_LOCK:
         geo_err = GEO_LOAD_ERROR
     if geo_err:
         status_items.append((f"⚠ {geo_err[:40]}", curses.color_pair(CP_ERROR) | curses.A_BOLD))
-    if IN_GEO_VIEW:
-        status_items.append(("CATCH", curses.color_pair(CP_MAGENTA) | curses.A_BOLD))
-    geo_count = len(GEO_CONNECTIONS_CACHE)
+    with CONNECTIONS_LOCK:
+        geo_count = len(GEO_CONNECTIONS_CACHE)
 
     if FILTER_QUERY:
         status_items.append((f"Filter:{FILTER_QUERY}", curses.color_pair(CP_MAGENTA) | curses.A_BOLD))
@@ -1047,7 +1154,7 @@ def update_selection_id(conns):
 
 
 def draw_ui(stdscr):
-    global SORT_BY, FILTER_QUERY, CHECK_GEO_IPS, IS_PAUSED, IPINFO_STATUS_MSG
+    global SORT_BY, FILTER_QUERY, IS_PAUSED, IPINFO_STATUS_MSG, NEEDS_REDRAW
     global SELECTED_ROW, SCROLL_OFFSET, MODAL_DATA, MODAL_WIN, AUTO_FOLLOW_MODE, SELECTED_CONN_ID
     global IN_GEO_VIEW, GEO_SELECTED_ROW, GEO_SCROLL_OFFSET, GEO_SELECTED_CONN_ID
     global VIEW_MODE
@@ -1055,239 +1162,235 @@ def draw_ui(stdscr):
     curses.use_default_colors()
     curses.curs_set(0)
     stdscr.nodelay(True)
-    stdscr.timeout(50)
+    stdscr.timeout(150)
 
     curses.init_pair(CP_ERROR, curses.COLOR_RED, -1)
     curses.init_pair(CP_GREEN, curses.COLOR_GREEN, -1)
     curses.init_pair(CP_MAGENTA, curses.COLOR_MAGENTA, -1)
     curses.init_pair(CP_GEO, curses.COLOR_BLUE, -1)
     curses.init_pair(CP_YELLOW, curses.COLOR_YELLOW, -1)
-    curses.init_pair(CP_SEL, curses.COLOR_BLACK, curses.COLOR_MAGENTA)
-    curses.init_pair(CP_SEL_DEAD, curses.COLOR_BLACK, curses.COLOR_RED)
     curses.init_pair(CP_CLOSED, 8, -1)
 
     threading.Thread(target=geo_db_updater_loop, daemon=True).start()
 
     for server in SERVERS:
         threading.Thread(target=background_websocket_loop, args=(server,), daemon=True).start()
+        threading.Thread(target=proxies_polling_loop, args=(server,), daemon=True).start()
 
     modal_active_last_frame = False
+    NEEDS_REDRAW = True
+    sync_terminal_title()
 
-    while True:
-        key = stdscr.getch()
+    try:
+        while True:
+            clear_expired_status_msg()
+            sync_terminal_title()
+            key = stdscr.getch()
+            if key != -1:
+                NEEDS_REDRAW = True
 
-        with MODAL_LOCK:
-            has_modal = MODAL_DATA is not None
+            with MODAL_LOCK:
+                has_modal = MODAL_DATA is not None
 
-        if has_modal:
-            if not modal_active_last_frame:
-                stdscr.erase()
-                draw_main_interface(stdscr)
-                stdscr.refresh()
-                modal_active_last_frame = True
+            if has_modal:
+                if not modal_active_last_frame:
+                    stdscr.erase()
+                    draw_main_interface(stdscr)
+                    stdscr.refresh()
+                    modal_active_last_frame = True
 
-            if key in [27, ord("q"), ord("Q"), curses.KEY_ENTER, 10, 13]:
-                with MODAL_LOCK:
-                    MODAL_DATA = None
-                    MODAL_WIN = None
-                modal_active_last_frame = False
-                stdscr.erase()
-                draw_main_interface(stdscr)
-                stdscr.refresh()
+                if key in [27, ord("q"), ord("Q"), curses.KEY_ENTER, 10, 13]:
+                    with MODAL_LOCK:
+                        MODAL_DATA = None
+                        MODAL_WIN = None
+                    modal_active_last_frame = False
+                    NEEDS_REDRAW = True
+                    continue
+
+                if NEEDS_REDRAW:
+                    draw_modal_overlay(stdscr)
+                    NEEDS_REDRAW = False
                 continue
 
-            draw_modal_overlay(stdscr)
-            continue
+            modal_active_last_frame = False
 
-        modal_active_last_frame = False
+            conns, _ = get_active_connections()
 
-        with CONNECTIONS_LOCK:
-            if IN_GEO_VIEW:
-                conns = list(GEO_CONNECTIONS_CACHE.values())
-                conns.sort(key=lambda x: str(x.get("start", "") or ""), reverse=True)
-            else:
-                conns = list(LATEST_CONNECTIONS)
-
-        if key in [ord("q"), ord("Q")]:
-            break
-        elif key == 27:
-            if not IN_GEO_VIEW:
-                IN_GEO_VIEW = True
-                GEO_SELECTED_ROW = 0
-                GEO_SCROLL_OFFSET = 0
-                continue
-            else:
-                IN_GEO_VIEW = False
-                continue
-        elif key in [ord("x"), ord("X")]:
-            sel_idx = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
-            if 0 <= sel_idx < len(conns):
-                conn = conns[sel_idx]
-                conn_id = conn.get("id")
-                if conn_id:
-                    with CONNECTIONS_LOCK:
-                        GEO_CONNECTIONS_CACHE[(conn.get("_server", 0), conn_id)] = conn
-        elif key in [ord("p"), ord("P"), ord(" ")]:
-            IS_PAUSED = not IS_PAUSED
-        elif key in [ord("r"), ord("R")]:
-            CHECK_GEO_IPS = not CHECK_GEO_IPS
-        elif key in [ord("s"), ord("S")]:
-            if not IN_GEO_VIEW:
-                sort_keys = ["end", "sip", "dport", "upload", "download"]
-                try:
-                    curr_idx = sort_keys.index(SORT_BY)
-                except ValueError:
-                    curr_idx = 0
-                SORT_BY = sort_keys[(curr_idx + 1) % len(sort_keys)]
-
-                if SORT_BY != "end" and AUTO_FOLLOW_MODE == "bottom":
-                    AUTO_FOLLOW_MODE = "none"
-
-                thread_pool.submit(merge_connections)
-        elif key == curses.KEY_UP:
-            if IN_GEO_VIEW:
-                if GEO_SELECTED_ROW > 0:
-                    GEO_SELECTED_ROW -= 1
-                update_selection_id(conns)
-            else:
-                if SELECTED_ROW > 0:
-                    SELECTED_ROW -= 1
-                update_selection_id(conns)
-        elif key == curses.KEY_DOWN:
-            if IN_GEO_VIEW:
-                if GEO_SELECTED_ROW < len(conns) - 1:
-                    GEO_SELECTED_ROW += 1
-                update_selection_id(conns)
-            else:
-                if SELECTED_ROW < len(conns) - 1:
-                    SELECTED_ROW += 1
-                    if SELECTED_ROW == len(conns) - 1 and SORT_BY == "end":
-                        AUTO_FOLLOW_MODE = "bottom"
-                elif SORT_BY == "end":
-                    AUTO_FOLLOW_MODE = "bottom"
-                update_selection_id(conns)
-        elif key in [curses.KEY_HOME, ord("g")]:
-            if IN_GEO_VIEW:
-                GEO_SELECTED_ROW = 0
-                GEO_SCROLL_OFFSET = 0
-                update_selection_id(conns)
-            else:
-                SELECTED_ROW = 0
-                SCROLL_OFFSET = 0
-                AUTO_FOLLOW_MODE = "top"
-                update_selection_id(conns)
-        elif key in [curses.KEY_END, ord("G")]:
-            if conns:
-                if IN_GEO_VIEW:
-                    GEO_SELECTED_ROW = len(conns) - 1
+            if key in [ord("q"), ord("Q")]:
+                break
+            elif key == 27:
+                if FILTER_QUERY:
+                    FILTER_QUERY = ""
                     update_selection_id(conns)
+                elif not IN_GEO_VIEW:
+                    IN_GEO_VIEW = True
+                    GEO_SELECTED_ROW = 0
+                    GEO_SCROLL_OFFSET = 0
                 else:
-                    SELECTED_ROW = len(conns) - 1
-                    if SORT_BY == "end":
-                        AUTO_FOLLOW_MODE = "bottom"
-                    update_selection_id(conns)
-        elif key == curses.KEY_NPAGE:
-            h, _ = stdscr.getmaxyx()
-            page_size = max(1, h - 2)
-            if IN_GEO_VIEW:
-                GEO_SELECTED_ROW = min(len(conns) - 1, GEO_SELECTED_ROW + page_size)
-                update_selection_id(conns)
-            else:
-                SELECTED_ROW = min(len(conns) - 1, SELECTED_ROW + page_size)
-                if SELECTED_ROW == len(conns) - 1 and SORT_BY == "end":
-                    AUTO_FOLLOW_MODE = "bottom"
-                update_selection_id(conns)
-        elif key == curses.KEY_PPAGE:
-            h, _ = stdscr.getmaxyx()
-            page_size = max(1, h - 2)
-            if IN_GEO_VIEW:
-                GEO_SELECTED_ROW = max(0, GEO_SELECTED_ROW - page_size)
-                update_selection_id(conns)
-            else:
-                SELECTED_ROW = max(0, SELECTED_ROW - page_size)
-                update_selection_id(conns)
-        elif key in [curses.KEY_ENTER, 10, 13]:
-            sel_idx = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
-            if 0 <= sel_idx < len(conns):
-                meta = conns[sel_idx].get("metadata", {})
-                sip = meta.get("sourceIP")
-                dip = meta.get("destinationIP")
-                host = meta.get("host")
-                open_geo_modal(sip, dip, host)
-
-        elif key in [ord("f"), ord("F")]:
-            if not IN_GEO_VIEW:
-                FILTER_QUERY = curses_prompt(stdscr, " Filter:")
-                update_selection_id(conns)
-
-        elif key in [ord("k"), ord("K")]:
-            sel_idx = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
-            if 0 <= sel_idx < len(conns):
-                conn = conns[sel_idx]
-                conn_id = conn.get("id")
-                server = SERVERS[conn.get("_server", 0)]
-                if conn_id:
-                    threading.Thread(
-                        target=api_request,
-                        args=(server, f"connections/{conn_id}", "DELETE"),
-                        daemon=True,
-                    ).start()
-                    IPINFO_STATUS_MSG = f"Killed #{sel_idx + 1}"
-        elif key == ord("c"):
-            sel_idx = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
-            if 0 <= sel_idx < len(conns):
-                meta = conns[sel_idx].get("metadata", {})
-                target = meta.get("destinationIP") or meta.get("host") or "-"
-                IPINFO_STATUS_MSG = f"Copied {target}" if copy_to_clipboard(target) else "Clipboard failed"
-        elif key == ord("C"):
-            sel_idx = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
-            if 0 <= sel_idx < len(conns):
-                sip = conns[sel_idx].get("metadata", {}).get("sourceIP")
-                IPINFO_STATUS_MSG = f"Copied {sip}" if copy_to_clipboard(sip) else "Clipboard failed"
-        elif key == ord("d"):
-            sel_idx = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
-            if 0 <= sel_idx < len(conns):
-                meta = conns[sel_idx].get("metadata", {})
-                host_val = meta.get("host") or "-"
-                IPINFO_STATUS_MSG = f"Copied {host_val}" if copy_to_clipboard(host_val) else "Clipboard failed"
-
-        elif key == ord('\t'):
-            if VIEW_MODE == "all":
-                VIEW_MODE = 0 if SERVERS else "all"
-            elif isinstance(VIEW_MODE, int) and VIEW_MODE + 1 < len(SERVERS):
-                VIEW_MODE += 1
-            else:
-                VIEW_MODE = "all"
-            SELECTED_ROW = 0
-            SCROLL_OFFSET = 0
-            SELECTED_CONN_ID = None
-            AUTO_FOLLOW_MODE = "top"
-
-        elif key in (curses.KEY_BACKSPACE, 127, 8):
-            if IN_GEO_VIEW:
-                sel_idx = GEO_SELECTED_ROW
+                    IN_GEO_VIEW = False
+            elif key in [ord("x"), ord("X")]:
+                sel_idx = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
                 if 0 <= sel_idx < len(conns):
                     conn = conns[sel_idx]
-                    key_pair = (conn.get("_server", 0), conn.get("id"))
-                    if key_pair[1]:
+                    conn_id = conn.get("id")
+                    if conn_id:
                         with CONNECTIONS_LOCK:
-                            GEO_CONNECTIONS_CACHE.pop(key_pair, None)
-                        if GEO_SELECTED_ROW >= len(GEO_CONNECTIONS_CACHE):
-                            GEO_SELECTED_ROW = max(0, len(GEO_CONNECTIONS_CACHE) - 1)
+                            GEO_CONNECTIONS_CACHE[(conn.get("_server", 0), conn_id)] = conn
+                        mark_redraw()
+            elif key in [ord("p"), ord("P"), ord(" ")]:
+                IS_PAUSED = not IS_PAUSED
+            elif key in [ord("s"), ord("S")]:
+                if not IN_GEO_VIEW:
+                    sort_keys = ["end", "sip", "dport", "upload", "download"]
+                    try:
+                        curr_idx = sort_keys.index(SORT_BY)
+                    except ValueError:
+                        curr_idx = 0
+                    SORT_BY = sort_keys[(curr_idx + 1) % len(sort_keys)]
+                    thread_pool.submit(merge_connections)
+            elif key == curses.KEY_UP:
+                if IN_GEO_VIEW:
+                    if GEO_SELECTED_ROW > 0:
+                        GEO_SELECTED_ROW -= 1
+                    update_selection_id(conns)
+                else:
+                    if SELECTED_ROW > 0:
+                        SELECTED_ROW -= 1
+                    update_selection_id(conns)
+            elif key == curses.KEY_DOWN:
+                if IN_GEO_VIEW:
+                    if GEO_SELECTED_ROW < len(conns) - 1:
+                        GEO_SELECTED_ROW += 1
+                    update_selection_id(conns)
+                else:
+                    if SELECTED_ROW < len(conns) - 1:
+                        SELECTED_ROW += 1
+                    update_selection_id(conns)
+            elif key in [curses.KEY_HOME, ord("g")]:
+                if IN_GEO_VIEW:
+                    GEO_SELECTED_ROW = 0
+                    GEO_SCROLL_OFFSET = 0
+                    update_selection_id(conns)
+                else:
+                    SELECTED_ROW = 0
+                    SCROLL_OFFSET = 0
+                    AUTO_FOLLOW_MODE = "top"
+                    update_selection_id(conns)
+            elif key in [curses.KEY_END, ord("G")]:
+                if conns:
+                    if IN_GEO_VIEW:
+                        GEO_SELECTED_ROW = len(conns) - 1
+                        update_selection_id(conns)
+                    else:
+                        SELECTED_ROW = len(conns) - 1
+                        update_selection_id(conns)
+            elif key == curses.KEY_NPAGE:
+                h, _ = stdscr.getmaxyx()
+                page_size = max(1, h - 2)
+                if IN_GEO_VIEW:
+                    GEO_SELECTED_ROW = min(len(conns) - 1, GEO_SELECTED_ROW + page_size)
+                    update_selection_id(conns)
+                else:
+                    SELECTED_ROW = min(len(conns) - 1, SELECTED_ROW + page_size)
+                    update_selection_id(conns)
+            elif key == curses.KEY_PPAGE:
+                h, _ = stdscr.getmaxyx()
+                page_size = max(1, h - 2)
+                if IN_GEO_VIEW:
+                    GEO_SELECTED_ROW = max(0, GEO_SELECTED_ROW - page_size)
+                    update_selection_id(conns)
+                else:
+                    SELECTED_ROW = max(0, SELECTED_ROW - page_size)
+                    update_selection_id(conns)
+            elif key in [curses.KEY_ENTER, 10, 13]:
+                sel_idx = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
+                if 0 <= sel_idx < len(conns):
+                    meta = conns[sel_idx].get("metadata", {})
+                    sip = meta.get("sourceIP")
+                    dip = meta.get("destinationIP")
+                    host = meta.get("host")
+                    open_geo_modal(sip, dip, host)
 
-        stdscr.erase()
-        draw_main_interface(stdscr)
-        stdscr.refresh()
+            elif key in [ord("f"), ord("F")]:
+                if not IN_GEO_VIEW:
+                    FILTER_QUERY = curses_prompt(stdscr, " Filter:")
+                    update_selection_id(conns)
+
+            elif key in [ord("k"), ord("K")]:
+                sel_idx = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
+                if 0 <= sel_idx < len(conns):
+                    conn = conns[sel_idx]
+                    conn_id = conn.get("id")
+                    server = SERVERS[conn.get("_server", 0)]
+                    if conn_id:
+                        set_status_msg(f"Killing #{sel_idx + 1}...")
+                        threading.Thread(
+                            target=kill_connection_worker,
+                            args=(server, conn_id, sel_idx + 1),
+                            daemon=True,
+                        ).start()
+            elif key == ord("c"):
+                sel_idx = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
+                if 0 <= sel_idx < len(conns):
+                    meta = conns[sel_idx].get("metadata", {})
+                    target = meta.get("destinationIP") or meta.get("host") or "-"
+                    set_status_msg(f"Copied {target}" if copy_to_clipboard(target) else "Clipboard failed")
+            elif key == ord("C"):
+                sel_idx = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
+                if 0 <= sel_idx < len(conns):
+                    meta = conns[sel_idx].get("metadata", {})
+                    sip = meta.get("sourceIP") or meta.get("host") or "-"
+                    set_status_msg(f"Copied {sip}" if copy_to_clipboard(sip) else "Clipboard failed")
+            elif key == ord("d"):
+                sel_idx = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
+                if 0 <= sel_idx < len(conns):
+                    meta = conns[sel_idx].get("metadata", {})
+                    host_val = meta.get("host") or "-"
+                    set_status_msg(f"Copied {host_val}" if copy_to_clipboard(host_val) else "Clipboard failed")
+
+            elif key == ord('\t'):
+                if VIEW_MODE == "all":
+                    VIEW_MODE = 0 if SERVERS else "all"
+                elif isinstance(VIEW_MODE, int) and VIEW_MODE + 1 < len(SERVERS):
+                    VIEW_MODE += 1
+                else:
+                    VIEW_MODE = "all"
+                if not IN_GEO_VIEW:
+                    SELECTED_ROW = 0
+                    SCROLL_OFFSET = 0
+                    SELECTED_CONN_ID = None
+                    AUTO_FOLLOW_MODE = "top"
+
+            elif key in (curses.KEY_BACKSPACE, 127, 8):
+                if IN_GEO_VIEW:
+                    sel_idx = GEO_SELECTED_ROW
+                    if 0 <= sel_idx < len(conns):
+                        conn = conns[sel_idx]
+                        key_pair = (conn.get("_server", 0), conn.get("id"))
+                        if key_pair[1]:
+                            with CONNECTIONS_LOCK:
+                                GEO_CONNECTIONS_CACHE.pop(key_pair, None)
+                            if GEO_SELECTED_ROW >= len(GEO_CONNECTIONS_CACHE):
+                                GEO_SELECTED_ROW = max(0, len(GEO_CONNECTIONS_CACHE) - 1)
+
+            if NEEDS_REDRAW:
+                stdscr.erase()
+                draw_main_interface(stdscr)
+                stdscr.refresh()
+                NEEDS_REDRAW = False
+    finally:
+        close_geo_readers()
 
 
 def main():
     print("Initializing MaxMind GeoLite2 databases...")
     init_geo_readers()
 
-    set_terminal_title(SERVERS[0].get("tab_name", "sing-box"))
+    set_terminal_title("sing" if len(SERVERS) <= 1 else "0")
     try:
         curses.wrapper(draw_ui)
     except KeyboardInterrupt:
+        close_geo_readers()
         sys.exit(0)
 
 
