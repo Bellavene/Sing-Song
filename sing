@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
+import argparse
 import curses
 import json
 import os
+import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -10,6 +13,7 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Reduce curses escape key delay from default (1000ms) to 25ms for instant response
 os.environ["ESCDELAY"] = "25"
@@ -33,6 +37,16 @@ except ImportError:
 # ---------------------------------------------------------------------------
 CONFIG_PATH = os.path.expanduser("~/.config/sing-song/config.json")
 
+DEFAULT_COLORS = {
+    "default": "#e5e5e5",
+    "error": "#ef4444",
+    "green": "#22c55e",
+    "magenta": "#d946ef",
+    "geo": "#3b82f6",
+    "yellow": "#eab308",
+    "closed": "#6b7280",
+}
+
 DEFAULT_CONFIG = {
     "servers": [
         {
@@ -44,8 +58,42 @@ DEFAULT_CONFIG = {
     "geo_country_code": "RU",
     "geoip_country_mmdb": "~/.config/sing-song/GeoLite2-Country.mmdb",
     "geoip_asn_mmdb": "~/.config/sing-song/GeoLite2-ASN.mmdb",
-    "max_servers": 9
+    "max_servers": 9,
+    "web_enabled": False,
+    "web_headless": False,
+    "web_host": "127.0.0.1",
+    "web_port": 8443,
+    "web_path": f"/{secrets.token_hex(12)}",
+    "web_certfile": "",
+    "web_keyfile": "",
+    "colors": dict(DEFAULT_COLORS),
 }
+
+
+def normalize_web_path(raw_path):
+    p = str(raw_path or "").strip()
+    if not p:
+        p = f"/{secrets.token_hex(12)}"
+    if not p.startswith("/"):
+        p = "/" + p
+    p = p.rstrip("/")
+    return p or "/"
+
+
+def sanitize_hex_color(val, fallback):
+    s = str(val or "").strip()
+    if len(s) == 7 and s.startswith("#") and all(c in "0123456789abcdefABCDEF" for c in s[1:]):
+        return s.lower()
+    return fallback
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        with open(CONFIG_PATH, "w") as f:
+            json.dump(cfg, f, indent=2)
+    except Exception:
+        pass
 
 
 def load_config():
@@ -78,12 +126,28 @@ def load_config():
 
     cfg["servers"] = servers
     cfg.setdefault("geo_country_code", "RU")
+    cfg["web_enabled"] = bool(cfg.get("web_enabled", True))
+    cfg["web_headless"] = bool(cfg.get("web_headless", False))
+    cfg["web_host"] = str(cfg.get("web_host") or "127.0.0.1").strip()
+    cfg["web_port"] = int(cfg.get("web_port") or 8443)
+    cfg["web_path"] = normalize_web_path(cfg.get("web_path"))
+    cfg["web_certfile"] = str(cfg.get("web_certfile") or "").strip()
+    cfg["web_keyfile"] = str(cfg.get("web_keyfile") or "").strip()
+
+    raw_colors = cfg.get("colors") if isinstance(cfg.get("colors"), dict) else {}
+    colors = {}
+    for k, default_hex in DEFAULT_COLORS.items():
+        colors[k] = sanitize_hex_color(raw_colors.get(k), default_hex)
+    cfg["colors"] = colors
+
     return cfg
 
 
 CONFIG = load_config()
 SERVERS = CONFIG["servers"]
 GEO_COUNTRY_CODE = CONFIG.get("geo_country_code", "RU")
+COLORS = CONFIG["colors"]
+HEADLESS_WEB = bool(CONFIG.get("web_headless", False))
 
 # Color pair configuration (indices)
 CP_DEFAULT = 0
@@ -123,6 +187,22 @@ GEO_SELECTED_CONN_ID = None
 MODAL_DATA = None
 MODAL_LOCK = threading.Lock()
 MODAL_WIN = None
+
+# Color menu state (shared between TUI and Web)
+COLOR_MENU_OPEN = False
+COLOR_MENU_INDEX = 0
+COLOR_KEYS = ["default", "error", "green", "magenta", "geo", "yellow", "closed"]
+COLOR_PRESETS = [
+    ("#e5e5e5", "White"),
+    ("#ef4444", "Red"),
+    ("#22c55e", "Green"),
+    ("#d946ef", "Magenta"),
+    ("#3b82f6", "Blue"),
+    ("#eab308", "Yellow"),
+    ("#06b6d4", "Cyan"),
+    ("#f97316", "Orange"),
+    ("#6b7280", "Gray"),
+]
 
 # Per-server runtime state
 for _i, _s in enumerate(SERVERS):
@@ -180,6 +260,79 @@ def clear_expired_status_msg():
     if IPINFO_STATUS_MSG and IPINFO_STATUS_EXPIRES and time.monotonic() >= IPINFO_STATUS_EXPIRES:
         IPINFO_STATUS_MSG = ""
         IPINFO_STATUS_EXPIRES = 0.0
+        mark_redraw()
+
+
+def apply_curses_colors():
+    """Apply configured hex colors to curses color pairs when supported."""
+    if HEADLESS_WEB:
+        return
+    curses.use_default_colors()
+    can_rgb = curses.can_change_color() and curses.COLORS >= 16
+
+    def hex_to_curses_rgb(h):
+        r = int(h[1:3], 16) * 1000 // 255
+        g = int(h[3:5], 16) * 1000 // 255
+        b = int(h[5:7], 16) * 1000 // 255
+        return r, g, b
+
+    def nearest_basic_color(h):
+        r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+        palette = [
+            (curses.COLOR_RED, (239, 68, 68)),
+            (curses.COLOR_GREEN, (34, 197, 94)),
+            (curses.COLOR_MAGENTA, (217, 70, 239)),
+            (curses.COLOR_BLUE, (59, 130, 246)),
+            (curses.COLOR_YELLOW, (234, 179, 8)),
+            (curses.COLOR_CYAN, (6, 182, 212)),
+            (curses.COLOR_WHITE, (229, 229, 229)),
+        ]
+        best_c = curses.COLOR_WHITE
+        best_d = 10**9
+        for cid, (pr, pg, pb) in palette:
+            d = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2
+            if d < best_d:
+                best_d = d
+                best_c = cid
+        return best_c
+
+    pair_map = [
+        (CP_ERROR, "error", 101),
+        (CP_GREEN, "green", 102),
+        (CP_MAGENTA, "magenta", 103),
+        (CP_GEO, "geo", 104),
+        (CP_YELLOW, "yellow", 105),
+        (CP_CLOSED, "closed", 106),
+    ]
+    for pair_id, key, custom_idx in pair_map:
+        hx = COLORS.get(key, DEFAULT_COLORS[key])
+        if can_rgb and custom_idx < curses.COLORS:
+            try:
+                r, g, b = hex_to_curses_rgb(hx)
+                curses.init_color(custom_idx, r, g, b)
+                curses.init_pair(pair_id, custom_idx, -1)
+                continue
+            except curses.error:
+                pass
+        curses.init_pair(pair_id, nearest_basic_color(hx), -1)
+
+
+def update_colors_config(new_colors):
+    changed = False
+    for k in COLOR_KEYS:
+        if k in new_colors:
+            sanitized = sanitize_hex_color(new_colors[k], COLORS.get(k, DEFAULT_COLORS[k]))
+            if COLORS.get(k) != sanitized:
+                COLORS[k] = sanitized
+                changed = True
+    if changed:
+        CONFIG["colors"] = dict(COLORS)
+        save_config(CONFIG)
+        try:
+            apply_curses_colors()
+        except Exception:
+            pass
+        set_status_msg("Colors saved")
         mark_redraw()
 
 
@@ -440,6 +593,8 @@ def open_geo_modal(sip, dip, host=None):
 
 def set_terminal_title(title):
     global LAST_TERMINAL_TITLE
+    if HEADLESS_WEB:
+        return
     if title and title != LAST_TERMINAL_TITLE:
         sys.stdout.write(f"\033]0;{title}\007")
         sys.stdout.flush()
@@ -447,6 +602,8 @@ def set_terminal_title(title):
 
 
 def sync_terminal_title():
+    if HEADLESS_WEB:
+        return
     if len(SERVERS) <= 1:
         set_terminal_title("sing")
     else:
@@ -848,6 +1005,33 @@ def curses_prompt(stdscr, prompt_symbol):
     return val
 
 
+def draw_color_menu_overlay(stdscr):
+    h, w = stdscr.getmaxyx()
+    box_h = min(len(COLOR_KEYS) + 6, h - 4)
+    box_w = min(56, w - 4)
+    if box_h < 8 or box_w < 28:
+        return
+    start_y = (h - box_h) // 2
+    start_x = (w - box_w) // 2
+    win = curses.newwin(box_h, box_w, start_y, start_x)
+    win.erase()
+    win.attron(curses.color_pair(CP_MAGENTA) | curses.A_BOLD)
+    win.box()
+    win.addstr(0, 2, " Colors (saved to config.json) ", curses.color_pair(CP_MAGENTA) | curses.A_BOLD)
+    win.attroff(curses.color_pair(CP_MAGENTA) | curses.A_BOLD)
+
+    for i, key in enumerate(COLOR_KEYS):
+        y = 2 + i
+        if y >= box_h - 2:
+            break
+        hx = COLORS.get(key, DEFAULT_COLORS[key])
+        attr = curses.A_REVERSE if i == COLOR_MENU_INDEX else curses.A_BOLD
+        win.addstr(y, 2, f"{key:<10} {hx}", attr)
+
+    win.addstr(box_h - 2, 2, "Up/Down: select  Left/Right: cycle  Esc/m: close", curses.color_pair(CP_MAGENTA) | curses.A_BOLD)
+    win.refresh()
+
+
 def draw_modal_overlay(stdscr):
     global MODAL_WIN
     with MODAL_LOCK:
@@ -908,6 +1092,819 @@ def get_col_base_style(col_key, row_color, is_dead):
     if col_key in {"count", "scc", "cc", "net", "srv", "asn"}:
         return curses.color_pair(CP_MAGENTA) | curses.A_BOLD
     return row_color | curses.A_BOLD
+
+
+def build_ui_snapshot(max_visible_rows=None):
+    """Build a serializable snapshot shared by the web panel and API."""
+    clear_expired_status_msg()
+    conns, err = get_active_connections()
+
+    with CONNECTIONS_LOCK:
+        sel_row = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
+        scroll_off = GEO_SCROLL_OFFSET if IN_GEO_VIEW else SCROLL_OFFSET
+        if conns:
+            sel_row = max(0, min(sel_row, len(conns) - 1))
+        else:
+            sel_row = 0
+
+        if max_visible_rows is not None and max_visible_rows > 0:
+            if sel_row < scroll_off:
+                scroll_off = sel_row
+            elif sel_row >= scroll_off + max_visible_rows:
+                scroll_off = max(0, sel_row - max_visible_rows + 1)
+            visible_conns = conns[scroll_off: scroll_off + max_visible_rows]
+        else:
+            visible_conns = conns
+
+    show_srv = (VIEW_MODE == "all" and not IN_GEO_VIEW)
+    cols = ["type", "sip", "scc", "count", "cc", "dip", "host", "dport", "up", "down", "time", "net", "asn"]
+    if show_srv:
+        cols.insert(0, "srv")
+
+    rows = []
+    for offset, c in enumerate(visible_conns):
+        idx = scroll_off + offset
+        meta = c.get("metadata", {})
+        sip = str(meta.get("sourceIP") or "-")
+        dip = str(meta.get("destinationIP") or "-")
+        host = str(meta.get("host") or "-")
+        target_key = dip if dip != "-" else host
+
+        s_ip_info = lookup_geo(sip, allow_dns=False)
+        ip_info = lookup_geo(target_key, allow_dns=False)
+
+        raw_up = c.get("upload", 0)
+        raw_down = c.get("download", 0)
+        is_geo = ip_info.get("country") == GEO_COUNTRY_CODE
+        is_dead = raw_up == 0 or raw_down == 0
+        is_closed = bool(c.get("_is_closed", False))
+
+        row_color = "default"
+        if is_geo:
+            row_color = "geo"
+        elif is_dead:
+            row_color = "error"
+        elif is_closed:
+            row_color = "closed"
+
+        col_keys = list(cols)
+        col_styles = []
+        for k in col_keys:
+            if is_dead and k in {"dip", "host"}:
+                col_styles.append("error")
+            elif k in {"dip", "host"}:
+                col_styles.append("green")
+            elif k in {"count", "scc", "cc", "net", "srv", "asn"}:
+                col_styles.append("magenta")
+            else:
+                col_styles.append(row_color)
+
+        rows.append({
+            "idx": idx,
+            "id": c.get("id"),
+            "server": c.get("_server", 0),
+            "srv": str(c.get("_server_name") or "-"),
+            "type": clean_type(meta.get("type")),
+            "sip": sip,
+            "scc": s_ip_info.get("country", "-"),
+            "count": str(c.get("count", "1")),
+            "cc": ip_info.get("country", "-"),
+            "dip": dip,
+            "host": host,
+            "dport": str(meta.get("destinationPort") or "-"),
+            "up": fmt_bytes(raw_up),
+            "down": fmt_bytes(raw_down),
+            "time": parse_time(c.get("start")),
+            "net": str(meta.get("network") or "-").upper(),
+            "asn": ip_info.get("isp", "-"),
+            "row_color": row_color,
+            "col_styles": col_styles,
+            "selected": idx == sel_row,
+        })
+
+    with CONNECTIONS_LOCK:
+        servers_info = [
+            {
+                "idx": s["idx"],
+                "tab_name": s["tab_name"],
+                "alive": bool(s["alive"]),
+                "ws_connected": bool(s.get("ws_connected", False)),
+                "error": s.get("error"),
+                "proxies": [[g, n] for g, n in s["proxies"]],
+            }
+            for s in SERVERS
+        ]
+        geo_count = len(GEO_CONNECTIONS_CACHE)
+
+    with GEO_RELOAD_LOCK:
+        geo_err = GEO_LOAD_ERROR
+
+    with MODAL_LOCK:
+        modal_copy = dict(MODAL_DATA) if MODAL_DATA else None
+
+    return {
+        "error": err,
+        "paused": bool(IS_PAUSED),
+        "in_geo_view": bool(IN_GEO_VIEW),
+        "view_mode": VIEW_MODE,
+        "sort_by": SORT_BY,
+        "filter_query": FILTER_QUERY,
+        "status_msg": IPINFO_STATUS_MSG,
+        "geo_error": geo_err,
+        "geo_count": geo_count,
+        "selected_row": sel_row,
+        "scroll_offset": scroll_off,
+        "total_rows": len(conns),
+        "columns": cols,
+        "rows": rows,
+        "servers": servers_info,
+        "modal": modal_copy,
+        "colors": dict(COLORS),
+        "color_keys": list(COLOR_KEYS),
+        "color_menu_open": bool(COLOR_MENU_OPEN),
+        "color_menu_index": int(COLOR_MENU_INDEX),
+    }
+
+
+def apply_ui_action(payload):
+    global SELECTED_ROW, GEO_SELECTED_ROW, SCROLL_OFFSET, GEO_SCROLL_OFFSET
+    global SELECTED_CONN_ID, GEO_SELECTED_CONN_ID, AUTO_FOLLOW_MODE
+    global VIEW_MODE, IN_GEO_VIEW, IS_PAUSED, SORT_BY, FILTER_QUERY, MODAL_DATA, MODAL_WIN
+    global COLOR_MENU_OPEN, COLOR_MENU_INDEX
+
+    action = (payload or {}).get("action", "")
+    conns, _ = get_active_connections()
+    total = len(conns)
+
+    def set_sel(val, page_size=None, allow_follow_top=False):
+        global SELECTED_ROW, GEO_SELECTED_ROW, SCROLL_OFFSET, GEO_SCROLL_OFFSET, AUTO_FOLLOW_MODE
+        with CONNECTIONS_LOCK:
+            if total <= 0:
+                val = 0
+            else:
+                val = max(0, min(total - 1, val))
+            if IN_GEO_VIEW:
+                GEO_SELECTED_ROW = val
+                if page_size:
+                    if GEO_SELECTED_ROW < GEO_SCROLL_OFFSET:
+                        GEO_SCROLL_OFFSET = GEO_SELECTED_ROW
+                    elif GEO_SELECTED_ROW >= GEO_SCROLL_OFFSET + page_size:
+                        GEO_SCROLL_OFFSET = max(0, GEO_SELECTED_ROW - page_size + 1)
+            else:
+                SELECTED_ROW = val
+                if page_size:
+                    if SELECTED_ROW < SCROLL_OFFSET:
+                        SCROLL_OFFSET = SELECTED_ROW
+                    elif SELECTED_ROW >= SCROLL_OFFSET + page_size:
+                        SCROLL_OFFSET = max(0, SELECTED_ROW - page_size + 1)
+                if not allow_follow_top and val > 0:
+                    AUTO_FOLLOW_MODE = "none"
+        update_selection_id(conns)
+
+    with CONNECTIONS_LOCK:
+        cur_sel = GEO_SELECTED_ROW if IN_GEO_VIEW else SELECTED_ROW
+
+    if COLOR_MENU_OPEN and action not in ("toggle_color_menu", "escape", "color_menu_move", "color_menu_cycle", "set_colors"):
+        COLOR_MENU_OPEN = False
+
+    if action == "toggle_color_menu":
+        COLOR_MENU_OPEN = not COLOR_MENU_OPEN
+    elif action == "color_menu_move":
+        delta = int(payload.get("delta", 0))
+        COLOR_MENU_INDEX = (COLOR_MENU_INDEX + delta) % len(COLOR_KEYS)
+    elif action == "color_menu_cycle":
+        delta = int(payload.get("delta", 1))
+        key = COLOR_KEYS[COLOR_MENU_INDEX % len(COLOR_KEYS)]
+        preset_hexes = [h for h, _ in COLOR_PRESETS]
+        cur_hex = COLORS.get(key, DEFAULT_COLORS[key])
+        try:
+            idx = preset_hexes.index(cur_hex)
+            next_hex = preset_hexes[(idx + delta) % len(preset_hexes)]
+        except ValueError:
+            next_hex = preset_hexes[0]
+        update_colors_config({key: next_hex})
+    elif action == "set_colors":
+        if isinstance(payload.get("colors"), dict):
+            update_colors_config(payload["colors"])
+    elif action == "move":
+        delta = int(payload.get("delta", 0))
+        set_sel(cur_sel + delta)
+    elif action in ("page_up", "page_down"):
+        page_size = max(1, int(payload.get("page_size", 20) or 20))
+        delta = -page_size if action == "page_up" else page_size
+        set_sel(cur_sel + delta, page_size=page_size)
+    elif action == "select":
+        set_sel(int(payload.get("index", 0)))
+    elif action == "home":
+        with CONNECTIONS_LOCK:
+            if IN_GEO_VIEW:
+                GEO_SELECTED_ROW = 0
+                GEO_SCROLL_OFFSET = 0
+            else:
+                SELECTED_ROW = 0
+                SCROLL_OFFSET = 0
+                AUTO_FOLLOW_MODE = "top"
+        update_selection_id(conns)
+    elif action == "end":
+        if total > 0:
+            set_sel(total - 1)
+    elif action == "escape":
+        if COLOR_MENU_OPEN:
+            COLOR_MENU_OPEN = False
+            mark_redraw()
+            return
+        with MODAL_LOCK:
+            if MODAL_DATA is not None:
+                MODAL_DATA = None
+                MODAL_WIN = None
+                mark_redraw()
+                return
+        if FILTER_QUERY:
+            FILTER_QUERY = ""
+            update_selection_id(conns)
+        else:
+            IN_GEO_VIEW = not IN_GEO_VIEW
+            if IN_GEO_VIEW:
+                GEO_SELECTED_ROW = 0
+                GEO_SCROLL_OFFSET = 0
+    elif action == "toggle_catch_view":
+        IN_GEO_VIEW = not IN_GEO_VIEW
+        if IN_GEO_VIEW:
+            GEO_SELECTED_ROW = 0
+            GEO_SCROLL_OFFSET = 0
+    elif action == "toggle_pause":
+        IS_PAUSED = not IS_PAUSED
+    elif action == "cycle_sort":
+        if not IN_GEO_VIEW:
+            sort_keys = ["end", "sip", "dport", "upload", "download"]
+            try:
+                idx = sort_keys.index(SORT_BY)
+            except ValueError:
+                idx = 0
+            SORT_BY = sort_keys[(idx + 1) % len(sort_keys)]
+            thread_pool.submit(merge_connections)
+    elif action == "set_filter":
+        if not IN_GEO_VIEW:
+            FILTER_QUERY = str(payload.get("query", "")).strip()
+            update_selection_id(conns)
+    elif action == "cycle_view":
+        if VIEW_MODE == "all":
+            VIEW_MODE = 0 if SERVERS else "all"
+        elif isinstance(VIEW_MODE, int) and VIEW_MODE + 1 < len(SERVERS):
+            VIEW_MODE += 1
+        else:
+            VIEW_MODE = "all"
+        if not IN_GEO_VIEW:
+            SELECTED_ROW = 0
+            SCROLL_OFFSET = 0
+            SELECTED_CONN_ID = None
+            AUTO_FOLLOW_MODE = "top"
+    elif action == "catch_row":
+        if 0 <= cur_sel < total:
+            conn = conns[cur_sel]
+            cid = conn.get("id")
+            if cid:
+                with CONNECTIONS_LOCK:
+                    GEO_CONNECTIONS_CACHE[(conn.get("_server", 0), cid)] = conn
+    elif action == "remove_catch":
+        if IN_GEO_VIEW and 0 <= cur_sel < total:
+            conn = conns[cur_sel]
+            key_pair = (conn.get("_server", 0), conn.get("id"))
+            if key_pair[1]:
+                with CONNECTIONS_LOCK:
+                    GEO_CONNECTIONS_CACHE.pop(key_pair, None)
+                    if GEO_SELECTED_ROW >= len(GEO_CONNECTIONS_CACHE):
+                        GEO_SELECTED_ROW = max(0, len(GEO_CONNECTIONS_CACHE) - 1)
+    elif action == "kill":
+        if 0 <= cur_sel < total:
+            conn = conns[cur_sel]
+            cid = conn.get("id")
+            srv = SERVERS[conn.get("_server", 0)]
+            if cid:
+                set_status_msg(f"Killing #{cur_sel + 1}...")
+                threading.Thread(target=kill_connection_worker, args=(srv, cid, cur_sel + 1), daemon=True).start()
+    elif action == "geo_modal":
+        if 0 <= cur_sel < total:
+            meta = conns[cur_sel].get("metadata", {})
+            open_geo_modal(meta.get("sourceIP"), meta.get("destinationIP"), meta.get("host"))
+    elif action == "close_modal":
+        with MODAL_LOCK:
+            MODAL_DATA = None
+            MODAL_WIN = None
+    elif action == "copy":
+        mode = payload.get("mode", "c")
+        if 0 <= cur_sel < total:
+            meta = conns[cur_sel].get("metadata", {})
+            if mode == "C":
+                val = meta.get("sourceIP") or meta.get("host") or "-"
+            elif mode == "d":
+                val = meta.get("host") or "-"
+            else:
+                val = meta.get("destinationIP") or meta.get("host") or "-"
+            ok = copy_to_clipboard(val)
+            set_status_msg(f"Copied {val}" if ok else f"Copy: {val}")
+
+    mark_redraw()
+
+
+def build_web_html(base_path):
+    api_state = f"{base_path}/api/state"
+    api_action = f"{base_path}/api/action"
+    api_colors = f"{base_path}/api/colors"
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>sing</title>
+<style>
+  :root {{
+    --c-default: #e5e5e5;
+    --c-error: #ef4444;
+    --c-green: #22c55e;
+    --c-magenta: #d946ef;
+    --c-geo: #3b82f6;
+    --c-yellow: #eab308;
+    --c-closed: #6b7280;
+  }}
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    background: #000000; color: var(--c-default);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    font-size: 13px; line-height: 18px; overflow: hidden;
+  }}
+  #app {{ display: flex; flex-direction: column; height: 100vh; width: 100vw; background: #000; }}
+  #table-wrap {{ flex: 1; overflow-y: hidden; overflow-x: auto; background: #000; }}
+  #grid {{ width: max-content; min-width: 100%; }}
+  .row-line {{ display: flex; width: 100%; height: 18px; cursor: pointer; font-weight: 700; white-space: pre; }}
+  .lead-pad {{ display: inline-block; width: 2ch; background: #000000; }}
+  .cell {{ display: inline-block; background: #000000; }}
+  .gap {{ display: inline-block; width: 2ch; background: #000000; }}
+  .c-default {{ color: var(--c-default); --cell-bg: var(--c-default); }}
+  .c-error {{ color: var(--c-error); --cell-bg: var(--c-error); }}
+  .c-green {{ color: var(--c-green); --cell-bg: var(--c-green); }}
+  .c-magenta {{ color: var(--c-magenta); --cell-bg: var(--c-magenta); }}
+  .c-geo {{ color: var(--c-geo); --cell-bg: var(--c-geo); }}
+  .c-yellow {{ color: var(--c-yellow); --cell-bg: var(--c-yellow); }}
+  .c-closed {{ color: var(--c-closed); --cell-bg: var(--c-closed); }}
+  .sel .lead-pad, .sel .cell, .sel .gap, .sel .sel-tail {{
+    background: var(--cell-bg);
+    color: #000000;
+  }}
+  .sel-tail {{ flex: 1; display: inline-block; background: #000000; }}
+  #status {{
+    height: 24px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 6px; background: #000; border-top: 1px solid #1f1f1f;
+    font-weight: 700; white-space: nowrap; overflow: hidden; gap: 8px;
+  }}
+  #status-left {{ display: flex; gap: 8px; overflow: hidden; text-overflow: ellipsis; }}
+  #status-right {{ display: flex; align-items: center; gap: 8px; color: var(--c-magenta); flex-shrink: 0; }}
+  #color-btn {{
+    background: #000; color: var(--c-magenta); border: 1px solid var(--c-magenta);
+    font: inherit; font-size: 11px; padding: 0 6px; cursor: pointer;
+  }}
+  .srv-active {{ color: var(--c-default); }}
+  .srv-ws {{ color: var(--c-green); }}
+  .srv-alive {{ color: var(--c-magenta); }}
+  .srv-err {{ color: var(--c-error); }}
+  #filter-bar {{
+    display: none; position: fixed; left: 0; right: 0; bottom: 0; height: 24px;
+    background: #000; align-items: center; padding: 0 6px; gap: 6px; z-index: 20;
+  }}
+  #filter-bar input {{
+    flex: 1; background: #000; color: var(--c-default); border: none; outline: none;
+    font: inherit; font-weight: 700;
+  }}
+  .overlay {{
+    display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.65);
+    align-items: center; justify-content: center; z-index: 30;
+  }}
+  .box {{
+    width: min(680px, 94vw); background: #000; border: 2px solid var(--c-magenta);
+    padding: 14px 18px; color: var(--c-default);
+  }}
+  .box h3 {{ margin: 0 0 10px; color: var(--c-magenta); }}
+  .modal-ip {{ color: var(--c-yellow); font-weight: 700; margin-top: 8px; }}
+  .modal-sub {{ margin-left: 18px; color: var(--c-default); }}
+  .modal-host {{ color: var(--c-green); margin-top: 10px; }}
+  .modal-foot {{ color: var(--c-magenta); margin-top: 14px; font-size: 12px; }}
+  .color-row {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 6px 0; }}
+  .color-row label {{ width: 110px; font-weight: 700; }}
+  .color-row input[type="color"] {{ background: #000; border: 1px solid #444; width: 64px; height: 26px; cursor: pointer; }}
+  .color-actions {{ display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }}
+  .color-actions button {{ background: #000; color: var(--c-default); border: 1px solid var(--c-magenta); padding: 4px 12px; font: inherit; cursor: pointer; }}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="table-wrap"><div id="grid"></div></div>
+  <div id="status">
+    <div id="status-left"></div>
+    <div id="status-right">
+      <button id="color-btn" type="button" title="Colors (m)">Colors [m]</button>
+      <span id="status-counts"></span>
+    </div>
+  </div>
+</div>
+<div id="filter-bar">
+  <span style="color:var(--c-magenta);font-weight:700;"> Filter:</span>
+  <input id="filter-input" type="text" autocomplete="off" />
+</div>
+<div id="modal-backdrop" class="overlay">
+  <div class="box">
+    <h3>Local GeoIP Connection Details</h3>
+    <div id="modal-body"></div>
+    <div class="modal-foot">Press Enter / Esc / Q to close</div>
+  </div>
+</div>
+<div id="color-backdrop" class="overlay">
+  <div class="box">
+    <h3>Colors (saved to config.json)</h3>
+    <div id="color-fields"></div>
+    <div class="color-actions">
+      <button id="color-save" type="button">Save</button>
+      <button id="color-close" type="button">Close (Esc)</button>
+    </div>
+  </div>
+</div>
+<script>
+const STATE_URL = {json.dumps(api_state)};
+const ACTION_URL = {json.dumps(api_action)};
+const COLORS_URL = {json.dumps(api_colors)};
+let state = null;
+let filterOpen = false;
+let colorDraft = {{}};
+
+function getPageSize() {{
+  const wrap = document.getElementById("table-wrap");
+  const h = (wrap && wrap.clientHeight) || window.innerHeight - 24 || 400;
+  const firstRow = document.querySelector(".row-line");
+  const rowH = (firstRow && firstRow.getBoundingClientRect().height) || 18;
+  return Math.max(1, Math.floor(h / rowH));
+}}
+
+function applyCssColors(colors) {{
+  if (!colors) return;
+  const root = document.documentElement;
+  for (const [k, v] of Object.entries(colors)) {{
+    root.style.setProperty("--c-" + k, v);
+  }}
+}}
+
+async function sendAction(obj) {{
+  try {{
+    const res = await fetch(ACTION_URL, {{
+      method: "POST",
+      headers: {{"Content-Type": "application/json"}},
+      body: JSON.stringify(obj),
+    }});
+    if (res.ok) {{
+      state = await res.json();
+      render();
+    }}
+  }} catch (e) {{}}
+}}
+
+async function pollState() {{
+  try {{
+    const pageSize = getPageSize();
+    const res = await fetch(`${{STATE_URL}}?rows=${{pageSize}}`, {{cache: "no-store"}});
+    if (res.ok) {{
+      state = await res.json();
+      render();
+    }}
+  }} catch (e) {{}}
+}}
+
+function render() {{
+  if (!state) return;
+  applyCssColors(state.colors);
+
+  const cols = state.columns || [];
+  const rows = state.rows || [];
+  const widths = {{}};
+  for (const c of cols) widths[c] = 0;
+  for (const r of rows) {{
+    for (const c of cols) {{
+      const v = String(r[c] ?? "");
+      if (v.length > widths[c]) widths[c] = v.length;
+    }}
+  }}
+  const alignRight = new Set(["sip", "count", "dport", "up", "down"]);
+  const grid = document.getElementById("grid");
+  const frag = document.createDocumentFragment();
+
+  for (const r of rows) {{
+    const div = document.createElement("div");
+    div.className = "row-line" + (r.selected ? " sel" : "");
+    div.onclick = () => sendAction({{action: "select", index: r.idx}});
+    div.ondblclick = () => sendAction({{action: "geo_modal"}});
+
+    const styles = r.col_styles || [];
+    const lead = document.createElement("span");
+    lead.className = "lead-pad c-" + (styles[0] || "default");
+    lead.textContent = "  ";
+    div.appendChild(lead);
+
+    cols.forEach((c, i) => {{
+      const raw = String(r[c] ?? "");
+      const pad = " ".repeat(Math.max(0, widths[c] - raw.length));
+      const text = alignRight.has(c) ? (pad + raw) : (raw + pad);
+      const span = document.createElement("span");
+      span.className = "cell c-" + (styles[i] || "default");
+      span.textContent = text;
+      div.appendChild(span);
+
+      if (i < cols.length - 1) {{
+        const gap = document.createElement("span");
+        gap.className = "gap c-" + (styles[i + 1] || "default");
+        gap.textContent = "  ";
+        div.appendChild(gap);
+      }}
+    }});
+    if (r.selected) {{
+      const tail = document.createElement("span");
+      tail.className = "sel-tail c-" + (styles[styles.length - 1] || "default");
+      div.appendChild(tail);
+    }}
+    frag.appendChild(div);
+  }}
+  grid.replaceChildren(frag);
+
+  const left = document.getElementById("status-left");
+  const items = [];
+  const modeLabel = state.paused ? "PAUSED" : (state.in_geo_view ? "CATCH" : "LIVE");
+  items.push(`<span class="srv-alive">${{modeLabel}}</span>`);
+  if (!state.in_geo_view) {{
+    const sortMap = {{download:"↓", upload:"↑", sip:"IP", dport:"Port", end:"•"}};
+    if (sortMap[state.sort_by]) items.push(`<span class="srv-alive">${{sortMap[state.sort_by]}}</span>`);
+  }}
+  for (const s of (state.servers || [])) {{
+    let cls = "srv-err";
+    if (state.view_mode !== "all" && s.idx === state.view_mode) cls = "srv-active";
+    else if (s.ws_connected) cls = "srv-ws";
+    else if (s.alive) cls = "srv-alive";
+    items.push(`<span class="${{cls}}">${{escapeHtml(s.tab_name)}}</span>`);
+  }}
+  for (const s of (state.servers || [])) {{
+    if (!s.alive) continue;
+    for (const [g, n] of (s.proxies || [])) {{
+      items.push(`<span class="srv-alive">${{escapeHtml(g)}}→${{escapeHtml(n)}}</span>`);
+    }}
+  }}
+  if (state.geo_error) items.push(`<span class="srv-err">⚠ ${{escapeHtml(state.geo_error.slice(0, 40))}}</span>`);
+  if (state.filter_query) items.push(`<span class="srv-alive">Filter:${{escapeHtml(state.filter_query)}}</span>`);
+  if (state.status_msg) items.push(`<span class="srv-alive">${{escapeHtml(state.status_msg)}}</span>`);
+  left.innerHTML = items.join(" ");
+
+  const pos = state.total_rows ? (state.selected_row + 1) : 0;
+  document.getElementById("status-counts").textContent = `[${{state.geo_count}}] ${{pos}}/${{state.total_rows}}`;
+
+  const mb = document.getElementById("modal-backdrop");
+  if (state.modal) {{
+    const m = state.modal;
+    const sd = m.s_data || {{}}, dd = m.d_data || {{}};
+    let html = `
+      <div class="modal-ip">Source: [${{escapeHtml(sd.country || "-")}}] ${{escapeHtml(sd.ip || "-")}}</div>
+      <div class="modal-sub">${{sd.loading ? "Looking up local GeoIP database..." : (sd.error ? "Info: " + escapeHtml(sd.error) : "ASN / Org: " + escapeHtml(sd.isp || "-"))}}</div>
+      <div class="modal-ip">Destination: [${{escapeHtml(dd.country || "-")}}] ${{escapeHtml(dd.ip || "-")}}</div>
+      <div class="modal-sub">${{dd.loading ? "Looking up local GeoIP database..." : (dd.error ? "Info: " + escapeHtml(dd.error) : "ASN / Org: " + escapeHtml(dd.isp || "-"))}}</div>
+    `;
+    if (m.host && m.host !== "-") html += `<div class="modal-host">Host: ${{escapeHtml(m.host)}}</div>`;
+    document.getElementById("modal-body").innerHTML = html;
+    mb.style.display = "flex";
+  }} else {{
+    mb.style.display = "none";
+  }}
+
+  const cb = document.getElementById("color-backdrop");
+  if (state.color_menu_open) {{
+    if (cb.style.display !== "flex") {{
+      colorDraft = Object.assign({{}}, state.colors || {{}});
+      renderColorFields();
+    }}
+    cb.style.display = "flex";
+  }} else {{
+    cb.style.display = "none";
+  }}
+}}
+
+function renderColorFields() {{
+  const wrap = document.getElementById("color-fields");
+  const keys = (state && state.color_keys) || ["default","error","green","magenta","geo","yellow","closed"];
+  wrap.innerHTML = keys.map((k, idx) => {{
+    const active = idx === (state.color_menu_index || 0) ? 'style="color:var(--c-yellow)"' : '';
+    const val = colorDraft[k] || "#e5e5e5";
+    return `<div class="color-row"><label ${{active}}>${{k}}</label><input type="color" data-key="${{k}}" value="${{val}}" /><span>${{val}}</span></div>`;
+  }}).join("");
+  wrap.querySelectorAll('input[type="color"]').forEach(inp => {{
+    inp.addEventListener("input", e => {{
+      const k = e.target.dataset.key;
+      colorDraft[k] = e.target.value;
+      e.target.nextElementSibling.textContent = e.target.value;
+      applyCssColors(colorDraft);
+    }});
+  }});
+}}
+
+document.getElementById("color-btn").onclick = () => sendAction({{action: "toggle_color_menu"}});
+document.getElementById("color-close").onclick = () => sendAction({{action: "escape"}});
+document.getElementById("color-save").onclick = async () => {{
+  try {{
+    const res = await fetch(COLORS_URL, {{
+      method: "POST",
+      headers: {{"Content-Type": "application/json"}},
+      body: JSON.stringify({{colors: colorDraft}}),
+    }});
+    if (res.ok) {{
+      const data = await res.json();
+      if (data.state) state = data.state;
+      await sendAction({{action: "escape"}});
+    }}
+  }} catch (e) {{}}
+}};
+
+function escapeHtml(s) {{
+  return String(s).replace(/[&<>"']/g, m => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[m]));
+}}
+
+const filterBar = document.getElementById("filter-bar");
+const filterInput = document.getElementById("filter-input");
+filterInput.addEventListener("keydown", e => {{
+  if (e.key === "Enter") {{
+    filterOpen = false;
+    filterBar.style.display = "none";
+    sendAction({{action: "set_filter", query: filterInput.value}});
+  }} else if (e.key === "Escape") {{
+    filterOpen = false;
+    filterBar.style.display = "none";
+    sendAction({{action: "set_filter", query: ""}});
+  }}
+}});
+
+window.addEventListener("keydown", e => {{
+  if (filterOpen) return;
+  if (state && state.color_menu_open) {{
+    if (e.key === "ArrowUp") {{ e.preventDefault(); e.stopPropagation(); sendAction({{action: "color_menu_move", delta: -1}}); return; }}
+    if (e.key === "ArrowDown") {{ e.preventDefault(); e.stopPropagation(); sendAction({{action: "color_menu_move", delta: 1}}); return; }}
+    if (e.key === "ArrowLeft") {{ e.preventDefault(); e.stopPropagation(); sendAction({{action: "color_menu_cycle", delta: -1}}); return; }}
+    if (e.key === "ArrowRight") {{ e.preventDefault(); e.stopPropagation(); sendAction({{action: "color_menu_cycle", delta: 1}}); return; }}
+    if (e.key === "Escape" || e.key === "m" || e.key === "M") {{ e.preventDefault(); e.stopPropagation(); sendAction({{action: "escape"}}); return; }}
+    return;
+  }}
+  if (state && state.modal) {{
+    if (["Escape", "Enter", "q", "Q"].includes(e.key)) {{
+      e.preventDefault();
+      e.stopPropagation();
+      sendAction({{action: "close_modal"}});
+    }}
+    return;
+  }}
+  if (e.key === "PageUp" || e.code === "PageUp") {{
+    e.preventDefault();
+    e.stopPropagation();
+    sendAction({{action: "page_up", page_size: getPageSize()}});
+    return;
+  }}
+  if (e.key === "PageDown" || e.code === "PageDown") {{
+    e.preventDefault();
+    e.stopPropagation();
+    sendAction({{action: "page_down", page_size: getPageSize()}});
+    return;
+  }}
+  const map = {{
+    "ArrowUp": () => sendAction({{action: "move", delta: -1}}),
+    "ArrowDown": () => sendAction({{action: "move", delta: 1}}),
+    "Home": () => sendAction({{action: "home"}}),
+    "g": () => sendAction({{action: "home"}}),
+    "End": () => sendAction({{action: "end"}}),
+    "G": () => sendAction({{action: "end"}}),
+    "Tab": () => sendAction({{action: "cycle_view"}}),
+    "Escape": () => sendAction({{action: "escape"}}),
+    "m": () => sendAction({{action: "toggle_color_menu"}}),
+    "M": () => sendAction({{action: "toggle_color_menu"}}),
+    "x": () => sendAction({{action: "catch_row"}}),
+    "X": () => sendAction({{action: "catch_row"}}),
+    "Backspace": () => sendAction({{action: "remove_catch"}}),
+    "Delete": () => sendAction({{action: "remove_catch"}}),
+    "p": () => sendAction({{action: "toggle_pause"}}),
+    "P": () => sendAction({{action: "toggle_pause"}}),
+    " ": () => sendAction({{action: "toggle_pause"}}),
+    "s": () => sendAction({{action: "cycle_sort"}}),
+    "S": () => sendAction({{action: "cycle_sort"}}),
+    "k": () => sendAction({{action: "kill"}}),
+    "K": () => sendAction({{action: "kill"}}),
+    "Enter": () => sendAction({{action: "geo_modal"}}),
+    "c": () => sendAction({{action: "copy", mode: "c"}}),
+    "C": () => sendAction({{action: "copy", mode: "C"}}),
+    "d": () => sendAction({{action: "copy", mode: "d"}}),
+  }};
+  if (e.key === "f" || e.key === "F") {{
+    e.preventDefault();
+    e.stopPropagation();
+    filterOpen = true;
+    filterBar.style.display = "flex";
+    filterInput.value = (state && state.filter_query) || "";
+    filterInput.focus();
+    return;
+  }}
+  if (map[e.key]) {{
+    e.preventDefault();
+    e.stopPropagation();
+    map[e.key]();
+  }}
+}});
+
+pollState();
+setInterval(pollState, 400);
+</script>
+</body>
+</html>
+"""
+
+
+def start_web_server():
+    if not CONFIG.get("web_enabled", True):
+        return None
+
+    host = CONFIG.get("web_host", "127.0.0.1")
+    port = int(CONFIG.get("web_port", 8443))
+    base_path = normalize_web_path(CONFIG.get("web_path"))
+    html_bytes = build_web_html(base_path).encode("utf-8")
+
+    class PanelHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def _send_json(self, code, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            qs = urllib.parse.parse_qs(parsed.query)
+            if path == base_path:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+            elif path == f"{base_path}/api/state":
+                rows_param = qs.get("rows", [None])[0]
+                max_rows = int(rows_param) if (rows_param and rows_param.isdigit()) else None
+                self._send_json(200, build_ui_snapshot(max_visible_rows=max_rows))
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+            if path not in (f"{base_path}/api/action", f"{base_path}/api/colors"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(min(length, 65536))
+            try:
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+            except Exception:
+                payload = {}
+            if path == f"{base_path}/api/colors":
+                if isinstance(payload.get("colors"), dict):
+                    update_colors_config(payload["colors"])
+                self._send_json(200, {"colors": dict(COLORS), "state": build_ui_snapshot()})
+                return
+            apply_ui_action(payload)
+            self._send_json(200, build_ui_snapshot())
+
+    try:
+        httpd = ThreadingHTTPServer((host, port), PanelHandler)
+    except Exception as e:
+        sys.stderr.write(f"Web server failed to bind {host}:{port}: {e}\n")
+        return None
+
+    certfile = os.path.expanduser(CONFIG.get("web_certfile", ""))
+    keyfile = os.path.expanduser(CONFIG.get("web_keyfile", ""))
+    scheme = "http"
+    if certfile and keyfile and os.path.exists(certfile) and os.path.exists(keyfile):
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
+            httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+            scheme = "https"
+        except Exception as e:
+            sys.stderr.write(f"TLS setup failed ({e}), serving HTTP instead.\n")
+    elif certfile or keyfile:
+        sys.stderr.write("Web cert/key not found, serving HTTP instead.\n")
+
+    sys.stderr.write(f"Web panel listening on {scheme}://{host}:{port}{base_path}\n")
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
 
 
 def draw_main_interface(stdscr):
@@ -1039,6 +2036,14 @@ def draw_main_interface(stdscr):
         col_styles = [get_col_base_style(col_key, row_color, is_dead) for col_key, _ in col_values]
 
         curr_x = 0
+        lead_str = "  "[:w]
+        lead_style = (col_styles[0] | curses.A_REVERSE) if (is_selected and col_styles) else col_styles[0]
+        try:
+            stdscr.addstr(screen_y, curr_x, lead_str, lead_style)
+        except curses.error:
+            pass
+        curr_x += len(lead_str)
+
         for col_idx, ((_, col_str), base_style) in enumerate(zip(col_values, col_styles)):
             if curr_x >= w:
                 break
@@ -1173,30 +2178,27 @@ def update_selection_id(conns):
             SELECTED_CONN_ID = (c.get("_server"), c.get("id"))
 
 
-def draw_ui(stdscr):
-    global SORT_BY, FILTER_QUERY, IS_PAUSED, IPINFO_STATUS_MSG, NEEDS_REDRAW, LAST_REDRAW_TIME
-    global SELECTED_ROW, SCROLL_OFFSET, MODAL_DATA, MODAL_WIN, AUTO_FOLLOW_MODE, SELECTED_CONN_ID
-    global IN_GEO_VIEW, GEO_SELECTED_ROW, GEO_SCROLL_OFFSET, GEO_SELECTED_CONN_ID
-    global VIEW_MODE
-
-    curses.use_default_colors()
-    curses.curs_set(0)
-    stdscr.nodelay(True)
-    stdscr.timeout(100)
-
-    curses.init_pair(CP_ERROR, curses.COLOR_RED, -1)
-    curses.init_pair(CP_GREEN, curses.COLOR_GREEN, -1)
-    curses.init_pair(CP_MAGENTA, curses.COLOR_MAGENTA, -1)
-    curses.init_pair(CP_GEO, curses.COLOR_BLUE, -1)
-    curses.init_pair(CP_YELLOW, curses.COLOR_YELLOW, -1)
-    curses.init_pair(CP_CLOSED, 8, -1)
-
+def start_background_workers():
     threading.Thread(target=geo_db_updater_loop, daemon=True).start()
-
     for server in SERVERS:
         threading.Thread(target=background_websocket_loop, args=(server,), daemon=True).start()
         threading.Thread(target=proxies_polling_loop, args=(server,), daemon=True).start()
 
+
+def draw_ui(stdscr):
+    global SORT_BY, FILTER_QUERY, IS_PAUSED, IPINFO_STATUS_MSG, NEEDS_REDRAW, LAST_REDRAW_TIME
+    global SELECTED_ROW, SCROLL_OFFSET, MODAL_DATA, MODAL_WIN, AUTO_FOLLOW_MODE, SELECTED_CONN_ID
+    global IN_GEO_VIEW, GEO_SELECTED_ROW, GEO_SCROLL_OFFSET, GEO_SELECTED_CONN_ID
+    global VIEW_MODE, COLOR_MENU_OPEN, COLOR_MENU_INDEX
+
+    curses.curs_set(0)
+    stdscr.nodelay(True)
+    stdscr.timeout(100)
+    apply_curses_colors()
+
+    start_background_workers()
+
+    httpd = start_web_server()
     modal_active_last_frame = False
     NEEDS_REDRAW = True
     sync_terminal_title()
@@ -1208,6 +2210,31 @@ def draw_ui(stdscr):
             input_received = key != -1
             if input_received:
                 NEEDS_REDRAW = True
+
+            if COLOR_MENU_OPEN:
+                if key == curses.KEY_UP:
+                    COLOR_MENU_INDEX = (COLOR_MENU_INDEX - 1) % len(COLOR_KEYS)
+                elif key == curses.KEY_DOWN:
+                    COLOR_MENU_INDEX = (COLOR_MENU_INDEX + 1) % len(COLOR_KEYS)
+                elif key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                    delta = -1 if key == curses.KEY_LEFT else 1
+                    ckey = COLOR_KEYS[COLOR_MENU_INDEX]
+                    preset_hexes = [h for h, _ in COLOR_PRESETS]
+                    cur_hex = COLORS.get(ckey, DEFAULT_COLORS[ckey])
+                    try:
+                        nxt = preset_hexes[(preset_hexes.index(cur_hex) + delta) % len(preset_hexes)]
+                    except ValueError:
+                        nxt = preset_hexes[0]
+                    update_colors_config({ckey: nxt})
+                elif key in (27, ord("m"), ord("M"), ord("q"), ord("Q")):
+                    COLOR_MENU_OPEN = False
+                stdscr.erase()
+                draw_main_interface(stdscr)
+                stdscr.refresh()
+                draw_color_menu_overlay(stdscr)
+                NEEDS_REDRAW = False
+                LAST_REDRAW_TIME = time.monotonic()
+                continue
 
             with MODAL_LOCK:
                 has_modal = MODAL_DATA is not None
@@ -1241,6 +2268,9 @@ def draw_ui(stdscr):
 
             if key in [ord("q"), ord("Q")]:
                 break
+            elif key in (ord("m"), ord("M")):
+                COLOR_MENU_OPEN = True
+                COLOR_MENU_INDEX = 0
             elif key == 27:
                 if FILTER_QUERY:
                     FILTER_QUERY = ""
@@ -1405,12 +2435,50 @@ def draw_ui(stdscr):
                 NEEDS_REDRAW = False
                 LAST_REDRAW_TIME = now_m
     finally:
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
         close_geo_readers()
 
 
+def run_headless_web():
+    CONFIG["web_enabled"] = True
+    start_background_workers()
+    httpd = start_web_server()
+    if httpd is None:
+        close_geo_readers()
+        sys.exit(1)
+    stop_event = threading.Event()
+    try:
+        while not stop_event.is_set():
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        close_geo_readers()
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("mode", nargs="?", choices=["web"], help="Launch mode (web for headless web UI)")
+    parser.add_argument("--web", action="store_true", help="Run in headless web UI mode without TUI")
+    return parser.parse_args()
+
+
 def main():
+    global HEADLESS_WEB
+    args = parse_args()
+    if args.web or args.mode == "web":
+        HEADLESS_WEB = True
+
     print("Initializing MaxMind GeoLite2 databases...")
     init_geo_readers()
+
+    if HEADLESS_WEB:
+        run_headless_web()
+        return
 
     set_terminal_title("sing" if len(SERVERS) <= 1 else "0")
     try:
