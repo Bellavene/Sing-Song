@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 import argparse
+import base64
 import curses
+import hashlib
 import json
 import os
 import secrets
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -52,9 +55,11 @@ DEFAULT_CONFIG = {
         {
             "api": "http://127.0.0.1:444",
             "secret": "",
-            "tab_name": "Lo"
+            "tab_name": "S1",
+            "proxy": ""
         }
     ],
+    "api_proxy": "",
     "geo_country_code": "RU",
     "geoip_country_mmdb": "~/.config/sing-song/GeoLite2-Country.mmdb",
     "geoip_asn_mmdb": "~/.config/sing-song/GeoLite2-ASN.mmdb",
@@ -123,8 +128,10 @@ def load_config():
         s.setdefault("secret", "")
         s.setdefault("tab_name", "?")
         s["api"] = str(s["api"]).strip()
+        s["proxy"] = str(s.get("proxy") or "").strip()
 
     cfg["servers"] = servers
+    cfg["api_proxy"] = str(cfg.get("api_proxy") or "").strip()
     cfg.setdefault("geo_country_code", "RU")
     cfg["web_enabled"] = bool(cfg.get("web_enabled", True))
     cfg["web_headless"] = bool(cfg.get("web_headless", False))
@@ -242,6 +249,14 @@ GEOIP_DB_FILES = {
     },
 }
 
+WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WEB_CLIENTS_LOCK = threading.Lock()
+WEB_CLIENTS = set()
+
+
+def get_server_proxy(server):
+    return str((server or {}).get("proxy") or CONFIG.get("api_proxy") or "").strip()
+
 
 def mark_redraw():
     global NEEDS_REDRAW
@@ -338,8 +353,9 @@ def update_colors_config(new_colors):
 
 def geo_db_path(kind):
     key = f"geoip_{kind}_mmdb"
-    return os.path.expanduser(CONFIG.get(key) or
-                                 os.path.join(os.path.dirname(CONFIG_PATH), GEOIP_DB_FILES[kind]["name"]))
+    return os.path.expanduser(
+        CONFIG.get(key) or os.path.join(os.path.dirname(CONFIG_PATH), GEOIP_DB_FILES[kind]["name"])
+    )
 
 
 def download_geo_db(kind, dest_path):
@@ -508,17 +524,19 @@ def lookup_geo(target, allow_dns=False):
     try:
         if geo_reader:
             cdata = geo_reader.get(query_ip) or {}
-            country = (cdata.get("country") or {}).get("iso_code") \
-                or (cdata.get("registered_country") or {}).get("iso_code") \
-                or (cdata.get("continent") or {}).get("code") or "-"
+            country = (
+                (cdata.get("country") or {}).get("iso_code")
+                or (cdata.get("registered_country") or {}).get("iso_code")
+                or (cdata.get("continent") or {}).get("code")
+                or "-"
+            )
             res["country"] = country
         else:
             res["country"] = "-"
 
         if asn_reader:
             adata = asn_reader.get(query_ip) or {}
-            res["isp"] = adata.get("autonomous_system_organization") \
-                or adata.get("isp") or "-"
+            res["isp"] = adata.get("autonomous_system_organization") or adata.get("isp") or "-"
         else:
             res["isp"] = "-"
         res["error"] = None
@@ -640,9 +658,17 @@ def api_request(server, path, method="GET"):
     if server.get("secret"):
         headers["Authorization"] = f"Bearer {server['secret']}"
 
+    proxy = get_server_proxy(server)
+    if proxy:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        )
+    else:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
     req = urllib.request.Request(url, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=2) as resp:
+        with opener.open(req, timeout=2) as resp:
             if resp.status == 200:
                 body = resp.read().decode("utf-8")
                 return json.loads(body) if body else {}
@@ -921,6 +947,20 @@ def background_websocket_loop(server):
     if server.get("secret"):
         headers["Authorization"] = f"Bearer {server['secret']}"
 
+    proxy = get_server_proxy(server)
+    ws_proxy_kwargs = {}
+    if proxy:
+        p = urllib.parse.urlparse(proxy)
+        if p.hostname and p.port:
+            ws_proxy_kwargs["http_proxy_host"] = p.hostname
+            ws_proxy_kwargs["http_proxy_port"] = p.port
+            ws_proxy_kwargs["proxy_type"] = "socks5" if p.scheme.startswith("socks5") else "http"
+            if p.username:
+                ws_proxy_kwargs["http_proxy_auth"] = (
+                    urllib.parse.unquote(p.username),
+                    urllib.parse.unquote(p.password or ""),
+                )
+
     backoff = 2
     while True:
         ws = None
@@ -931,6 +971,7 @@ def background_websocket_loop(server):
                 timeout=5,
                 ping_interval=15,
                 ping_timeout=10,
+                **ws_proxy_kwargs,
             )
             with CONNECTIONS_LOCK:
                 server["alive"] = True
@@ -1062,8 +1103,12 @@ def draw_modal_overlay(stdscr):
         def draw_ip_block(y_offset, title, data):
             country = data.get("country") or "-"
             ip_str = data.get("ip") or "-"
-            MODAL_WIN.addstr(y_offset, 2, f"{title}: [{country}] {ip_str}",
-                             curses.color_pair(CP_YELLOW) | curses.A_BOLD)
+            MODAL_WIN.addstr(
+                y_offset,
+                2,
+                f"{title}: [{country}] {ip_str}",
+                curses.color_pair(CP_YELLOW) | curses.A_BOLD,
+            )
             if data.get("loading"):
                 MODAL_WIN.addstr(y_offset + 1, 4, "Looking up local GeoIP database...", curses.A_BOLD)
             elif data.get("error"):
@@ -1112,8 +1157,9 @@ def build_ui_snapshot(max_visible_rows=None):
                 scroll_off = sel_row
             elif sel_row >= scroll_off + max_visible_rows:
                 scroll_off = max(0, sel_row - max_visible_rows + 1)
-            visible_conns = conns[scroll_off: scroll_off + max_visible_rows]
+            visible_conns = conns[scroll_off : scroll_off + max_visible_rows]
         else:
+            scroll_off = 0
             visible_conns = conns
 
     show_srv = (VIEW_MODE == "all" and not IN_GEO_VIEW)
@@ -1224,6 +1270,80 @@ def build_ui_snapshot(max_visible_rows=None):
         "color_menu_open": bool(COLOR_MENU_OPEN),
         "color_menu_index": int(COLOR_MENU_INDEX),
     }
+
+
+def _ws_encode_frame(text, opcode=0x1):
+    payload = text.encode("utf-8") if isinstance(text, str) else text
+    length = len(payload)
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    if length < 126:
+        header.append(length)
+    elif length < 65536:
+        header.append(126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", length))
+    return bytes(header) + payload
+
+
+def _ws_recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_recv_frame(conn):
+    hdr = _ws_recv_exact(conn, 2)
+    if not hdr:
+        return None, None
+    b1, b2 = hdr[0], hdr[1]
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        ext = _ws_recv_exact(conn, 2)
+        if not ext:
+            return None, None
+        length = struct.unpack("!H", ext)[0]
+    elif length == 127:
+        ext = _ws_recv_exact(conn, 8)
+        if not ext:
+            return None, None
+        length = struct.unpack("!Q", ext)[0]
+    mask = _ws_recv_exact(conn, 4) if masked else None
+    if masked and not mask:
+        return None, None
+    payload = _ws_recv_exact(conn, length) if length else b""
+    if payload is None:
+        return None, None
+    if masked and mask:
+        payload = bytes(payload[i] ^ mask[i % 4] for i in range(length))
+    return opcode, payload
+
+
+def broadcast_web_state():
+    with WEB_CLIENTS_LOCK:
+        clients = list(WEB_CLIENTS)
+    if not clients:
+        return
+    frame = _ws_encode_frame(json.dumps(build_ui_snapshot(max_visible_rows=None)))
+    dead = []
+    for client in clients:
+        sock, send_lock = client
+        try:
+            with send_lock:
+                sock.sendall(frame)
+        except Exception:
+            dead.append(client)
+    if dead:
+        with WEB_CLIENTS_LOCK:
+            for client in dead:
+                WEB_CLIENTS.discard(client)
 
 
 def apply_ui_action(payload):
@@ -1408,16 +1528,20 @@ def apply_ui_action(payload):
 
 
 def build_web_html(base_path):
+    ws_path = f"{base_path}/ws"
     api_state = f"{base_path}/api/state"
     api_action = f"{base_path}/api/action"
     api_colors = f"{base_path}/api/colors"
-    return f"""<!doctype html>
+    template = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>sing</title>
 <style>
-  :root {{
+  :root {
     --c-default: #e5e5e5;
     --c-error: #ef4444;
     --c-green: #22c55e;
@@ -1425,74 +1549,147 @@ def build_web_html(base_path):
     --c-geo: #3b82f6;
     --c-yellow: #eab308;
     --c-closed: #6b7280;
-  }}
-  * {{ box-sizing: border-box; }}
-  html, body {{
+  }
+  * { box-sizing: border-box; }
+  html, body {
     margin: 0; padding: 0; height: 100%; width: 100%;
     background: #000000; color: var(--c-default);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     font-size: 13px; line-height: 18px; overflow: hidden;
-  }}
-  #app {{ display: flex; flex-direction: column; height: 100vh; width: 100vw; background: #000; }}
-  #table-wrap {{ flex: 1; overflow-y: hidden; overflow-x: auto; background: #000; }}
-  #grid {{ width: max-content; min-width: 100%; }}
-  .row-line {{ display: flex; width: 100%; height: 18px; cursor: pointer; font-weight: 700; white-space: pre; }}
-  .lead-pad {{ display: inline-block; width: 2ch; background: #000000; }}
-  .cell {{ display: inline-block; background: #000000; }}
-  .gap {{ display: inline-block; width: 2ch; background: #000000; }}
-  .c-default {{ color: var(--c-default); --cell-bg: var(--c-default); }}
-  .c-error {{ color: var(--c-error); --cell-bg: var(--c-error); }}
-  .c-green {{ color: var(--c-green); --cell-bg: var(--c-green); }}
-  .c-magenta {{ color: var(--c-magenta); --cell-bg: var(--c-magenta); }}
-  .c-geo {{ color: var(--c-geo); --cell-bg: var(--c-geo); }}
-  .c-yellow {{ color: var(--c-yellow); --cell-bg: var(--c-yellow); }}
-  .c-closed {{ color: var(--c-closed); --cell-bg: var(--c-closed); }}
-  .sel .lead-pad, .sel .cell, .sel .gap, .sel .sel-tail {{
+  }
+  #app {
+    display: flex; flex-direction: column; height: 100vh; width: 100vw;
+    min-height: 0; background: #000;
+  }
+  #table-wrap {
+    flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: auto;
+    background: #000; -webkit-overflow-scrolling: touch; touch-action: pan-x pan-y;
+  }
+  #grid { width: max-content; min-width: 100%; }
+  .row-line { display: flex; width: 100%; height: 18px; cursor: pointer; font-weight: 700; white-space: pre; }
+  .lead-pad { display: inline-block; width: 2ch; background: #000000; }
+  .cell { display: inline-block; background: #000000; }
+  .gap { display: inline-block; width: 2ch; background: #000000; }
+  .c-default { color: var(--c-default); --cell-bg: var(--c-default); }
+  .c-error { color: var(--c-error); --cell-bg: var(--c-error); }
+  .c-green { color: var(--c-green); --cell-bg: var(--c-green); }
+  .c-magenta { color: var(--c-magenta); --cell-bg: var(--c-magenta); }
+  .c-geo { color: var(--c-geo); --cell-bg: var(--c-geo); }
+  .c-yellow { color: var(--c-yellow); --cell-bg: var(--c-yellow); }
+  .c-closed { color: var(--c-closed); --cell-bg: var(--c-closed); }
+  .sel .lead-pad, .sel .cell, .sel .gap, .sel .sel-tail {
     background: var(--cell-bg);
     color: #000000;
-  }}
-  .sel-tail {{ flex: 1; display: inline-block; background: #000000; }}
-  #status {{
+  }
+  .sel-tail { flex: 1; display: inline-block; background: #000000; }
+  #status {
     height: 24px; display: flex; align-items: center; justify-content: space-between;
-    padding: 0 6px; background: #000; border-top: 1px solid #1f1f1f;
-    font-weight: 700; white-space: nowrap; overflow: hidden; gap: 8px;
-  }}
-  #status-left {{ display: flex; gap: 8px; overflow: hidden; text-overflow: ellipsis; }}
-  #status-right {{ display: flex; align-items: center; gap: 8px; color: var(--c-magenta); flex-shrink: 0; }}
-  #color-btn {{
+    padding: 0 6px; background: #000;
+    font-weight: 700; white-space: nowrap; overflow: hidden; gap: 8px; flex-shrink: 0;
+  }
+  #status-left { display: flex; gap: 8px; overflow: hidden; text-overflow: ellipsis; }
+  #status-right { display: flex; align-items: center; gap: 8px; color: var(--c-magenta); flex-shrink: 0; }
+  #color-btn, #kbd-btn {
     background: #000; color: var(--c-magenta); border: 1px solid var(--c-magenta);
     font: inherit; font-size: 11px; padding: 0 6px; cursor: pointer;
-  }}
-  .srv-active {{ color: var(--c-default); }}
-  .srv-ws {{ color: var(--c-green); }}
-  .srv-alive {{ color: var(--c-magenta); }}
-  .srv-err {{ color: var(--c-error); }}
-  #filter-bar {{
+  }
+  #kbd-btn { display: none; }
+  #ios-kbd-input {
+    position: fixed; left: -9999px; top: 0; width: 1px; height: 1px;
+    opacity: 0; border: none; outline: none; font-size: 16px;
+  }
+  .srv-active { color: var(--c-default); }
+  .srv-ws { color: var(--c-green); }
+  .srv-alive { color: var(--c-magenta); }
+  .srv-err { color: var(--c-error); }
+  #filter-bar {
     display: none; position: fixed; left: 0; right: 0; bottom: 0; height: 24px;
     background: #000; align-items: center; padding: 0 6px; gap: 6px; z-index: 20;
-  }}
-  #filter-bar input {{
+  }
+  #filter-bar input {
     flex: 1; background: #000; color: var(--c-default); border: none; outline: none;
     font: inherit; font-weight: 700;
-  }}
-  .overlay {{
+  }
+  .overlay {
     display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.65);
     align-items: center; justify-content: center; z-index: 30;
-  }}
-  .box {{
+  }
+  .box {
     width: min(680px, 94vw); background: #000; border: 2px solid var(--c-magenta);
     padding: 14px 18px; color: var(--c-default);
-  }}
-  .box h3 {{ margin: 0 0 10px; color: var(--c-magenta); }}
-  .modal-ip {{ color: var(--c-yellow); font-weight: 700; margin-top: 8px; }}
-  .modal-sub {{ margin-left: 18px; color: var(--c-default); }}
-  .modal-host {{ color: var(--c-green); margin-top: 10px; }}
-  .modal-foot {{ color: var(--c-magenta); margin-top: 14px; font-size: 12px; }}
-  .color-row {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 6px 0; }}
-  .color-row label {{ width: 110px; font-weight: 700; }}
-  .color-row input[type="color"] {{ background: #000; border: 1px solid #444; width: 64px; height: 26px; cursor: pointer; }}
-  .color-actions {{ display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }}
-  .color-actions button {{ background: #000; color: var(--c-default); border: 1px solid var(--c-magenta); padding: 4px 12px; font: inherit; cursor: pointer; }}
+  }
+  .box h3 { margin: 0 0 10px; color: var(--c-magenta); }
+  .modal-ip { color: var(--c-yellow); font-weight: 700; margin-top: 8px; }
+  .modal-sub { margin-left: 18px; color: var(--c-default); }
+  .modal-host { color: var(--c-green); margin-top: 10px; }
+  .modal-foot { color: var(--c-magenta); margin-top: 14px; font-size: 12px; }
+  .color-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 6px 0; }
+  .color-row label { width: 110px; font-weight: 700; }
+  .color-row input[type="color"] { background: #000; border: 1px solid #444; width: 64px; height: 26px; cursor: pointer; }
+  .color-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+  .color-actions button { background: #000; color: var(--c-default); border: 1px solid var(--c-magenta); padding: 4px 12px; font: inherit; cursor: pointer; }
+
+  html.ios-safari, html.ios-safari body {
+    -webkit-text-size-adjust: 100%;
+    height: 100dvh;
+    overflow: hidden;
+  }
+  html.ios-safari #app {
+    height: 100dvh;
+    min-height: 0;
+    padding-top: env(safe-area-inset-top);
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+  }
+  html.ios-safari #table-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-x: auto;
+    overflow-y: scroll;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
+    touch-action: pan-x pan-y;
+  }
+  html.ios-safari .row-line {
+    height: 18px;
+    line-height: 18px;
+    font-size: 13px;
+  }
+  html.ios-safari #status {
+    height: calc(38px + env(safe-area-inset-bottom));
+    padding: 0 10px env(safe-area-inset-bottom) 10px;
+    font-size: 13px;
+    gap: 10px;
+  }
+  html.ios-safari #color-btn,
+  html.ios-safari #kbd-btn {
+    display: inline-flex;
+    align-items: center;
+    min-height: 28px;
+    padding: 0 10px;
+    font-size: 12px;
+    border-radius: 6px;
+    touch-action: manipulation;
+  }
+  html.ios-safari #filter-bar {
+    height: calc(38px + env(safe-area-inset-bottom));
+    padding: 0 10px env(safe-area-inset-bottom) 10px;
+  }
+  html.ios-safari #filter-bar input {
+    font-size: 16px;
+  }
+  html.ios-safari .box {
+    width: min(680px, 95vw);
+    max-height: 82dvh;
+    overflow-y: auto;
+    border-radius: 10px;
+    padding: 16px;
+  }
+  html.ios-safari .color-actions button {
+    min-height: 36px;
+    padding: 6px 16px;
+    border-radius: 6px;
+  }
 </style>
 </head>
 <body>
@@ -1501,11 +1698,13 @@ def build_web_html(base_path):
   <div id="status">
     <div id="status-left"></div>
     <div id="status-right">
+      <button id="kbd-btn" type="button" title="Keyboard">Keys</button>
       <button id="color-btn" type="button" title="Colors (m)">Colors [m]</button>
       <span id="status-counts"></span>
     </div>
   </div>
 </div>
+<input id="ios-kbd-input" type="text" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-hidden="true" />
 <div id="filter-bar">
   <span style="color:var(--c-magenta);font-weight:700;"> Filter:</span>
   <input id="filter-input" type="text" autocomplete="off" />
@@ -1528,77 +1727,194 @@ def build_web_html(base_path):
   </div>
 </div>
 <script>
-const STATE_URL = {json.dumps(api_state)};
-const ACTION_URL = {json.dumps(api_action)};
-const COLORS_URL = {json.dumps(api_colors)};
+const WS_PATH = __WS_PATH__;
+const STATE_URL = __STATE_URL__;
+const ACTION_URL = __ACTION_URL__;
+const COLORS_URL = __COLORS_URL__;
 let state = null;
 let filterOpen = false;
-let colorDraft = {{}};
+let colorDraft = {};
+let uiSocket = null;
+let wsReconnectTimer = null;
+let fallbackPollTimer = null;
 
-function getPageSize() {{
+function isIOSSafari() {
+  const ua = navigator.userAgent || "";
+  const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  if (!isIOS) return false;
+  const isOtherIOSBrowser = /(CriOS|FxiOS|EdgiOS|OPiOS|DuckDuckGo|GSA)/i.test(ua);
+  return /WebKit/i.test(ua) && !isOtherIOSBrowser;
+}
+
+const IOS_SAFARI = isIOSSafari();
+if (IOS_SAFARI) {
+  document.documentElement.classList.add("ios-safari");
+}
+
+const kbdInput = document.getElementById("ios-kbd-input");
+const kbdBtn = document.getElementById("kbd-btn");
+
+function openIOSKeyboard() {
+  if (!IOS_SAFARI || !kbdInput) return;
+  kbdInput.value = "";
+  kbdInput.focus({preventScroll: true});
+}
+
+if (IOS_SAFARI && kbdBtn) {
+  kbdBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openIOSKeyboard();
+  });
+}
+
+function getPageSize() {
   const wrap = document.getElementById("table-wrap");
   const h = (wrap && wrap.clientHeight) || window.innerHeight - 24 || 400;
   const firstRow = document.querySelector(".row-line");
   const rowH = (firstRow && firstRow.getBoundingClientRect().height) || 18;
   return Math.max(1, Math.floor(h / rowH));
-}}
+}
 
-function applyCssColors(colors) {{
+function applyCssColors(colors) {
   if (!colors) return;
   const root = document.documentElement;
-  for (const [k, v] of Object.entries(colors)) {{
+  for (const [k, v] of Object.entries(colors)) {
     root.style.setProperty("--c-" + k, v);
-  }}
-}}
+  }
+}
 
-async function sendAction(obj) {{
-  try {{
-    const res = await fetch(ACTION_URL, {{
+async function sendAction(obj) {
+  if (uiSocket && uiSocket.readyState === WebSocket.OPEN) {
+    try {
+      uiSocket.send(JSON.stringify({type: "action", payload: obj}));
+      return;
+    } catch (e) {}
+  }
+  try {
+    const res = await fetch(ACTION_URL, {
       method: "POST",
-      headers: {{"Content-Type": "application/json"}},
+      headers: {"Content-Type": "application/json"},
       body: JSON.stringify(obj),
-    }});
-    if (res.ok) {{
+    });
+    if (res.ok) {
       state = await res.json();
       render();
-    }}
-  }} catch (e) {{}}
-}}
+    }
+  } catch (e) {}
+}
 
-async function pollState() {{
-  try {{
-    const pageSize = getPageSize();
-    const res = await fetch(`${{STATE_URL}}?rows=${{pageSize}}`, {{cache: "no-store"}});
-    if (res.ok) {{
+async function pollStateFallback() {
+  try {
+    const res = await fetch(`${STATE_URL}?rows=0`, {cache: "no-store"});
+    if (res.ok) {
       state = await res.json();
       render();
-    }}
-  }} catch (e) {{}}
-}}
+    }
+  } catch (e) {}
+}
 
-function render() {{
+function startFallbackPoll() {
+  if (fallbackPollTimer) return;
+  pollStateFallback();
+  fallbackPollTimer = setInterval(pollStateFallback, 1500);
+}
+
+function stopFallbackPoll() {
+  if (!fallbackPollTimer) return;
+  clearInterval(fallbackPollTimer);
+  fallbackPollTimer = null;
+}
+
+function connectUIWebSocket() {
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = `${proto}//${location.host}${WS_PATH}`;
+  try {
+    const ws = new WebSocket(url);
+    uiSocket = ws;
+    ws.onopen = () => {
+      stopFallbackPoll();
+      try { ws.send(JSON.stringify({type: "hello"})); } catch (e) {}
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg && msg.rows) {
+          state = msg;
+          render();
+        }
+      } catch (e) {}
+    };
+    ws.onclose = () => {
+      if (uiSocket === ws) uiSocket = null;
+      startFallbackPoll();
+      wsReconnectTimer = setTimeout(connectUIWebSocket, 1500);
+    };
+    ws.onerror = () => {
+      try { ws.close(); } catch (e) {}
+    };
+  } catch (e) {
+    startFallbackPoll();
+    wsReconnectTimer = setTimeout(connectUIWebSocket, 1500);
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, function(m) {
+    if (m === "&") return "&amp;";
+    if (m === "<") return "&lt;";
+    if (m === ">") return "&gt;";
+    if (m === '"') return "&quot;";
+    return "&#39;";
+  });
+}
+
+function render() {
   if (!state) return;
   applyCssColors(state.colors);
 
+  const wrap = document.getElementById("table-wrap");
+  const prevScrollTop = wrap ? wrap.scrollTop : 0;
+  const prevScrollLeft = wrap ? wrap.scrollLeft : 0;
+
   const cols = state.columns || [];
-  const rows = state.rows || [];
-  const widths = {{}};
+  const allRows = state.rows || [];
+  let rows = allRows;
+  let scrollOff = 0;
+  if (!IOS_SAFARI && wrap) {
+    const pageSize = getPageSize();
+    const sel = Math.max(0, Math.min(allRows.length - 1, state.selected_row || 0));
+    if (sel < scrollOff) scrollOff = sel;
+    else if (sel >= scrollOff + pageSize) scrollOff = Math.max(0, sel - pageSize + 1);
+    rows = allRows.slice(scrollOff, scrollOff + pageSize);
+  }
+
+  const widths = {};
   for (const c of cols) widths[c] = 0;
-  for (const r of rows) {{
-    for (const c of cols) {{
+  for (const r of rows) {
+    for (const c of cols) {
       const v = String(r[c] ?? "");
       if (v.length > widths[c]) widths[c] = v.length;
-    }}
-  }}
+    }
+  }
   const alignRight = new Set(["sip", "count", "dport", "up", "down"]);
   const grid = document.getElementById("grid");
   const frag = document.createDocumentFragment();
 
-  for (const r of rows) {{
+  for (const r of rows) {
     const div = document.createElement("div");
     div.className = "row-line" + (r.selected ? " sel" : "");
-    div.onclick = () => sendAction({{action: "select", index: r.idx}});
-    div.ondblclick = () => sendAction({{action: "geo_modal"}});
+    div.onclick = () => {
+      sendAction({action: "select", index: r.idx});
+      if (IOS_SAFARI && document.activeElement === kbdInput) {
+        openIOSKeyboard();
+      }
+    };
+    div.ondblclick = () => sendAction({action: "geo_modal"});
 
     const styles = r.col_styles || [];
     const lead = document.createElement("span");
@@ -1606,7 +1922,7 @@ function render() {{
     lead.textContent = "  ";
     div.appendChild(lead);
 
-    cols.forEach((c, i) => {{
+    cols.forEach((c, i) => {
       const raw = String(r[c] ?? "");
       const pad = " ".repeat(Math.max(0, widths[c] - raw.length));
       const text = alignRight.has(c) ? (pad + raw) : (raw + pad);
@@ -1615,212 +1931,233 @@ function render() {{
       span.textContent = text;
       div.appendChild(span);
 
-      if (i < cols.length - 1) {{
+      if (i < cols.length - 1) {
         const gap = document.createElement("span");
         gap.className = "gap c-" + (styles[i + 1] || "default");
         gap.textContent = "  ";
         div.appendChild(gap);
-      }}
-    }});
-    if (r.selected) {{
+      }
+    });
+    if (r.selected) {
       const tail = document.createElement("span");
       tail.className = "sel-tail c-" + (styles[styles.length - 1] || "default");
       div.appendChild(tail);
-    }}
+    }
     frag.appendChild(div);
-  }}
+  }
   grid.replaceChildren(frag);
+  if (wrap) {
+    wrap.scrollTop = prevScrollTop;
+    wrap.scrollLeft = prevScrollLeft;
+  }
 
   const left = document.getElementById("status-left");
   const items = [];
   const modeLabel = state.paused ? "PAUSED" : (state.in_geo_view ? "CATCH" : "LIVE");
-  items.push(`<span class="srv-alive">${{modeLabel}}</span>`);
-  if (!state.in_geo_view) {{
-    const sortMap = {{download:"↓", upload:"↑", sip:"IP", dport:"Port", end:"•"}};
-    if (sortMap[state.sort_by]) items.push(`<span class="srv-alive">${{sortMap[state.sort_by]}}</span>`);
-  }}
-  for (const s of (state.servers || [])) {{
+  items.push(`<span class="srv-alive">${modeLabel}</span>`);
+  if (!state.in_geo_view) {
+    const sortMap = {download:"↓", upload:"↑", sip:"IP", dport:"Port", end:"•"};
+    if (sortMap[state.sort_by]) items.push(`<span class="srv-alive">${sortMap[state.sort_by]}</span>`);
+  }
+  for (const s of (state.servers || [])) {
     let cls = "srv-err";
     if (state.view_mode !== "all" && s.idx === state.view_mode) cls = "srv-active";
     else if (s.ws_connected) cls = "srv-ws";
     else if (s.alive) cls = "srv-alive";
-    items.push(`<span class="${{cls}}">${{escapeHtml(s.tab_name)}}</span>`);
-  }}
-  for (const s of (state.servers || [])) {{
+    items.push(`<span class="${cls}">${escapeHtml(s.tab_name)}</span>`);
+  }
+  for (const s of (state.servers || [])) {
     if (!s.alive) continue;
-    for (const [g, n] of (s.proxies || [])) {{
-      items.push(`<span class="srv-alive">${{escapeHtml(g)}}→${{escapeHtml(n)}}</span>`);
-    }}
-  }}
-  if (state.geo_error) items.push(`<span class="srv-err">⚠ ${{escapeHtml(state.geo_error.slice(0, 40))}}</span>`);
-  if (state.filter_query) items.push(`<span class="srv-alive">Filter:${{escapeHtml(state.filter_query)}}</span>`);
-  if (state.status_msg) items.push(`<span class="srv-alive">${{escapeHtml(state.status_msg)}}</span>`);
+    for (const [g, n] of (s.proxies || [])) {
+      items.push(`<span class="srv-alive">${escapeHtml(g)}→${escapeHtml(n)}</span>`);
+    }
+  }
+  if (state.geo_error) items.push(`<span class="srv-err">⚠ ${escapeHtml(state.geo_error.slice(0, 40))}</span>`);
+  if (state.filter_query) items.push(`<span class="srv-alive">Filter:${escapeHtml(state.filter_query)}</span>`);
+  if (state.status_msg) items.push(`<span class="srv-alive">${escapeHtml(state.status_msg)}</span>`);
   left.innerHTML = items.join(" ");
 
   const pos = state.total_rows ? (state.selected_row + 1) : 0;
-  document.getElementById("status-counts").textContent = `[${{state.geo_count}}] ${{pos}}/${{state.total_rows}}`;
+  document.getElementById("status-counts").textContent = `[${state.geo_count}] ${pos}/${state.total_rows}`;
 
   const mb = document.getElementById("modal-backdrop");
-  if (state.modal) {{
+  if (state.modal) {
     const m = state.modal;
-    const sd = m.s_data || {{}}, dd = m.d_data || {{}};
+    const sd = m.s_data || {}, dd = m.d_data || {};
     let html = `
-      <div class="modal-ip">Source: [${{escapeHtml(sd.country || "-")}}] ${{escapeHtml(sd.ip || "-")}}</div>
-      <div class="modal-sub">${{sd.loading ? "Looking up local GeoIP database..." : (sd.error ? "Info: " + escapeHtml(sd.error) : "ASN / Org: " + escapeHtml(sd.isp || "-"))}}</div>
-      <div class="modal-ip">Destination: [${{escapeHtml(dd.country || "-")}}] ${{escapeHtml(dd.ip || "-")}}</div>
-      <div class="modal-sub">${{dd.loading ? "Looking up local GeoIP database..." : (dd.error ? "Info: " + escapeHtml(dd.error) : "ASN / Org: " + escapeHtml(dd.isp || "-"))}}</div>
+      <div class="modal-ip">Source: [${escapeHtml(sd.country || "-")}] ${escapeHtml(sd.ip || "-")}</div>
+      <div class="modal-sub">${sd.loading ? "Looking up local GeoIP database..." : (sd.error ? "Info: " + escapeHtml(sd.error) : "ASN / Org: " + escapeHtml(sd.isp || "-"))}</div>
+      <div class="modal-ip">Destination: [${escapeHtml(dd.country || "-")}] ${escapeHtml(dd.ip || "-")}</div>
+      <div class="modal-sub">${dd.loading ? "Looking up local GeoIP database..." : (dd.error ? "Info: " + escapeHtml(dd.error) : "ASN / Org: " + escapeHtml(dd.isp || "-"))}</div>
     `;
-    if (m.host && m.host !== "-") html += `<div class="modal-host">Host: ${{escapeHtml(m.host)}}</div>`;
+    if (m.host && m.host !== "-") html += `<div class="modal-host">Host: ${escapeHtml(m.host)}</div>`;
     document.getElementById("modal-body").innerHTML = html;
     mb.style.display = "flex";
-  }} else {{
+  } else {
     mb.style.display = "none";
-  }}
+  }
 
   const cb = document.getElementById("color-backdrop");
-  if (state.color_menu_open) {{
-    if (cb.style.display !== "flex") {{
-      colorDraft = Object.assign({{}}, state.colors || {{}});
+  if (state.color_menu_open) {
+    if (cb.style.display !== "flex") {
+      colorDraft = Object.assign({}, state.colors || {});
       renderColorFields();
-    }}
+    }
     cb.style.display = "flex";
-  }} else {{
+  } else {
     cb.style.display = "none";
-  }}
-}}
+  }
+}
 
-function renderColorFields() {{
+function renderColorFields() {
   const wrap = document.getElementById("color-fields");
   const keys = (state && state.color_keys) || ["default","error","green","magenta","geo","yellow","closed"];
-  wrap.innerHTML = keys.map((k, idx) => {{
+  wrap.innerHTML = keys.map((k, idx) => {
     const active = idx === (state.color_menu_index || 0) ? 'style="color:var(--c-yellow)"' : '';
     const val = colorDraft[k] || "#e5e5e5";
-    return `<div class="color-row"><label ${{active}}>${{k}}</label><input type="color" data-key="${{k}}" value="${{val}}" /><span>${{val}}</span></div>`;
-  }}).join("");
-  wrap.querySelectorAll('input[type="color"]').forEach(inp => {{
-    inp.addEventListener("input", e => {{
+    return `<div class="color-row"><label ${active}>${k}</label><input type="color" data-key="${k}" value="${val}" /><span>${val}</span></div>`;
+  }).join("");
+  wrap.querySelectorAll('input[type="color"]').forEach(inp => {
+    inp.addEventListener("input", e => {
       const k = e.target.dataset.key;
       colorDraft[k] = e.target.value;
       e.target.nextElementSibling.textContent = e.target.value;
       applyCssColors(colorDraft);
-    }});
-  }});
-}}
+    });
+  });
+}
 
-document.getElementById("color-btn").onclick = () => sendAction({{action: "toggle_color_menu"}});
-document.getElementById("color-close").onclick = () => sendAction({{action: "escape"}});
-document.getElementById("color-save").onclick = async () => {{
-  try {{
-    const res = await fetch(COLORS_URL, {{
+document.getElementById("color-btn").onclick = () => sendAction({action: "toggle_color_menu"});
+document.getElementById("color-close").onclick = () => sendAction({action: "escape"});
+document.getElementById("color-save").onclick = async () => {
+  try {
+    const res = await fetch(COLORS_URL, {
       method: "POST",
-      headers: {{"Content-Type": "application/json"}},
-      body: JSON.stringify({{colors: colorDraft}}),
-    }});
-    if (res.ok) {{
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({colors: colorDraft}),
+    });
+    if (res.ok) {
       const data = await res.json();
       if (data.state) state = data.state;
-      await sendAction({{action: "escape"}});
-    }}
-  }} catch (e) {{}}
-}};
-
-function escapeHtml(s) {{
-  return String(s).replace(/[&<>"']/g, m => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[m]));
-}}
+      await sendAction({action: "escape"});
+    }
+  } catch (e) {}
+};
 
 const filterBar = document.getElementById("filter-bar");
 const filterInput = document.getElementById("filter-input");
-filterInput.addEventListener("keydown", e => {{
-  if (e.key === "Enter") {{
+filterInput.addEventListener("keydown", e => {
+  if (e.key === "Enter") {
     filterOpen = false;
     filterBar.style.display = "none";
-    sendAction({{action: "set_filter", query: filterInput.value}});
-  }} else if (e.key === "Escape") {{
+    sendAction({action: "set_filter", query: filterInput.value});
+    if (IOS_SAFARI) openIOSKeyboard();
+  } else if (e.key === "Escape") {
     filterOpen = false;
     filterBar.style.display = "none";
-    sendAction({{action: "set_filter", query: ""}});
-  }}
-}});
+    sendAction({action: "set_filter", query: ""});
+    if (IOS_SAFARI) openIOSKeyboard();
+  }
+});
 
-window.addEventListener("keydown", e => {{
-  if (filterOpen) return;
-  if (state && state.color_menu_open) {{
-    if (e.key === "ArrowUp") {{ e.preventDefault(); e.stopPropagation(); sendAction({{action: "color_menu_move", delta: -1}}); return; }}
-    if (e.key === "ArrowDown") {{ e.preventDefault(); e.stopPropagation(); sendAction({{action: "color_menu_move", delta: 1}}); return; }}
-    if (e.key === "ArrowLeft") {{ e.preventDefault(); e.stopPropagation(); sendAction({{action: "color_menu_cycle", delta: -1}}); return; }}
-    if (e.key === "ArrowRight") {{ e.preventDefault(); e.stopPropagation(); sendAction({{action: "color_menu_cycle", delta: 1}}); return; }}
-    if (e.key === "Escape" || e.key === "m" || e.key === "M") {{ e.preventDefault(); e.stopPropagation(); sendAction({{action: "escape"}}); return; }}
-    return;
-  }}
-  if (state && state.modal) {{
-    if (["Escape", "Enter", "q", "Q"].includes(e.key)) {{
-      e.preventDefault();
-      e.stopPropagation();
-      sendAction({{action: "close_modal"}});
-    }}
-    return;
-  }}
-  if (e.key === "PageUp" || e.code === "PageUp") {{
-    e.preventDefault();
-    e.stopPropagation();
-    sendAction({{action: "page_up", page_size: getPageSize()}});
-    return;
-  }}
-  if (e.key === "PageDown" || e.code === "PageDown") {{
-    e.preventDefault();
-    e.stopPropagation();
-    sendAction({{action: "page_down", page_size: getPageSize()}});
-    return;
-  }}
-  const map = {{
-    "ArrowUp": () => sendAction({{action: "move", delta: -1}}),
-    "ArrowDown": () => sendAction({{action: "move", delta: 1}}),
-    "Home": () => sendAction({{action: "home"}}),
-    "g": () => sendAction({{action: "home"}}),
-    "End": () => sendAction({{action: "end"}}),
-    "G": () => sendAction({{action: "end"}}),
-    "Tab": () => sendAction({{action: "cycle_view"}}),
-    "Escape": () => sendAction({{action: "escape"}}),
-    "m": () => sendAction({{action: "toggle_color_menu"}}),
-    "M": () => sendAction({{action: "toggle_color_menu"}}),
-    "x": () => sendAction({{action: "catch_row"}}),
-    "X": () => sendAction({{action: "catch_row"}}),
-    "Backspace": () => sendAction({{action: "remove_catch"}}),
-    "Delete": () => sendAction({{action: "remove_catch"}}),
-    "p": () => sendAction({{action: "toggle_pause"}}),
-    "P": () => sendAction({{action: "toggle_pause"}}),
-    " ": () => sendAction({{action: "toggle_pause"}}),
-    "s": () => sendAction({{action: "cycle_sort"}}),
-    "S": () => sendAction({{action: "cycle_sort"}}),
-    "k": () => sendAction({{action: "kill"}}),
-    "K": () => sendAction({{action: "kill"}}),
-    "Enter": () => sendAction({{action: "geo_modal"}}),
-    "c": () => sendAction({{action: "copy", mode: "c"}}),
-    "C": () => sendAction({{action: "copy", mode: "C"}}),
-    "d": () => sendAction({{action: "copy", mode: "d"}}),
-  }};
-  if (e.key === "f" || e.key === "F") {{
-    e.preventDefault();
-    e.stopPropagation();
+function dispatchKeyAction(key, code) {
+  if (state && state.color_menu_open) {
+    if (key === "ArrowUp") { sendAction({action: "color_menu_move", delta: -1}); return true; }
+    if (key === "ArrowDown") { sendAction({action: "color_menu_move", delta: 1}); return true; }
+    if (key === "ArrowLeft") { sendAction({action: "color_menu_cycle", delta: -1}); return true; }
+    if (key === "ArrowRight") { sendAction({action: "color_menu_cycle", delta: 1}); return true; }
+    if (key === "Escape" || key === "m" || key === "M") { sendAction({action: "escape"}); return true; }
+    return false;
+  }
+  if (state && state.modal) {
+    if (["Escape", "Enter", "q", "Q"].includes(key)) {
+      sendAction({action: "close_modal"});
+      return true;
+    }
+    return false;
+  }
+  if (key === "PageUp" || code === "PageUp") {
+    sendAction({action: "page_up", page_size: getPageSize()});
+    return true;
+  }
+  if (key === "PageDown" || code === "PageDown") {
+    sendAction({action: "page_down", page_size: getPageSize()});
+    return true;
+  }
+  const map = {
+    "ArrowUp": () => sendAction({action: "move", delta: -1}),
+    "ArrowDown": () => sendAction({action: "move", delta: 1}),
+    "Home": () => sendAction({action: "home"}),
+    "g": () => sendAction({action: "home"}),
+    "End": () => sendAction({action: "end"}),
+    "G": () => sendAction({action: "end"}),
+    "Tab": () => sendAction({action: "cycle_view"}),
+    "Escape": () => sendAction({action: "escape"}),
+    "m": () => sendAction({action: "toggle_color_menu"}),
+    "M": () => sendAction({action: "toggle_color_menu"}),
+    "x": () => sendAction({action: "catch_row"}),
+    "X": () => sendAction({action: "catch_row"}),
+    "Backspace": () => sendAction({action: "remove_catch"}),
+    "Delete": () => sendAction({action: "remove_catch"}),
+    "p": () => sendAction({action: "toggle_pause"}),
+    "P": () => sendAction({action: "toggle_pause"}),
+    " ": () => sendAction({action: "toggle_pause"}),
+    "s": () => sendAction({action: "cycle_sort"}),
+    "S": () => sendAction({action: "cycle_sort"}),
+    "k": () => sendAction({action: "kill"}),
+    "K": () => sendAction({action: "kill"}),
+    "Enter": () => sendAction({action: "geo_modal"}),
+    "c": () => sendAction({action: "copy", mode: "c"}),
+    "C": () => sendAction({action: "copy", mode: "C"}),
+    "d": () => sendAction({action: "copy", mode: "d"}),
+  };
+  if (key === "f" || key === "F") {
     filterOpen = true;
     filterBar.style.display = "flex";
     filterInput.value = (state && state.filter_query) || "";
     filterInput.focus();
-    return;
-  }}
-  if (map[e.key]) {{
+    return true;
+  }
+  if (map[key]) {
+    map[key]();
+    return true;
+  }
+  return false;
+}
+
+if (IOS_SAFARI && kbdInput) {
+  kbdInput.addEventListener("input", () => {
+    const val = kbdInput.value;
+    if (!val) return;
+    const ch = val.slice(-1);
+    kbdInput.value = "";
+    dispatchKeyAction(ch, "");
+  });
+}
+
+window.addEventListener("keydown", e => {
+  if (filterOpen) return;
+  if (dispatchKeyAction(e.key, e.code)) {
     e.preventDefault();
     e.stopPropagation();
-    map[e.key]();
-  }}
-}});
+    if (IOS_SAFARI && kbdInput && document.activeElement === kbdInput) {
+      kbdInput.value = "";
+    }
+  }
+});
 
-pollState();
-setInterval(pollState, 400);
+connectUIWebSocket();
 </script>
 </body>
 </html>
 """
+    return (
+        template
+        .replace("__WS_PATH__", json.dumps(ws_path))
+        .replace("__STATE_URL__", json.dumps(api_state))
+        .replace("__ACTION_URL__", json.dumps(api_action))
+        .replace("__COLORS_URL__", json.dumps(api_colors))
+    )
 
 
 def start_web_server():
@@ -1830,6 +2167,7 @@ def start_web_server():
     host = CONFIG.get("web_host", "127.0.0.1")
     port = int(CONFIG.get("web_port", 8443))
     base_path = normalize_web_path(CONFIG.get("web_path"))
+    ws_path = f"{base_path}/ws"
     html_bytes = build_web_html(base_path).encode("utf-8")
 
     class PanelHandler(BaseHTTPRequestHandler):
@@ -1844,13 +2182,75 @@ def start_web_server():
             self.end_headers()
             self.wfile.write(body)
 
+        def _handle_websocket(self):
+            upgrade = (self.headers.get("Upgrade") or "").lower()
+            key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+            if upgrade != "websocket" or not key:
+                self.send_response(400)
+                self.end_headers()
+                return
+            accept = base64.b64encode(
+                hashlib.sha1((key + WS_MAGIC).encode("ascii")).digest()
+            ).decode("ascii")
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+
+            sock = self.connection
+            send_lock = threading.Lock()
+            client = (sock, send_lock)
+            with WEB_CLIENTS_LOCK:
+                WEB_CLIENTS.add(client)
+
+            try:
+                snap = _ws_encode_frame(json.dumps(build_ui_snapshot(max_visible_rows=None)))
+                with send_lock:
+                    sock.sendall(snap)
+                sock.settimeout(30.0)
+                while True:
+                    opcode, payload = _ws_recv_frame(sock)
+                    if opcode is None:
+                        break
+                    if opcode == 0x8:  # Close
+                        try:
+                            with send_lock:
+                                sock.sendall(_ws_encode_frame(b"", opcode=0x8))
+                        except Exception:
+                            pass
+                        break
+                    if opcode == 0x9:  # Ping
+                        try:
+                            with send_lock:
+                                sock.sendall(_ws_encode_frame(payload, opcode=0xA))
+                        except Exception:
+                            break
+                    if opcode == 0x1:
+                        try:
+                            msg = json.loads(payload.decode("utf-8"))
+                        except Exception:
+                            msg = {}
+                        if msg.get("type") == "action" and isinstance(msg.get("payload"), dict):
+                            apply_ui_action(msg["payload"])
+                            broadcast_web_state()
+            except Exception:
+                pass
+            finally:
+                with WEB_CLIENTS_LOCK:
+                    WEB_CLIENTS.discard(client)
+
         def do_GET(self):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             qs = urllib.parse.parse_qs(parsed.query)
+            if path == ws_path:
+                self._handle_websocket()
+                return
             if path == base_path:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
                 self.send_header("Content-Length", str(len(html_bytes)))
                 self.end_headers()
                 self.wfile.write(html_bytes)
@@ -1877,10 +2277,14 @@ def start_web_server():
             if path == f"{base_path}/api/colors":
                 if isinstance(payload.get("colors"), dict):
                     update_colors_config(payload["colors"])
-                self._send_json(200, {"colors": dict(COLORS), "state": build_ui_snapshot()})
+                snap = build_ui_snapshot()
+                broadcast_web_state()
+                self._send_json(200, {"colors": dict(COLORS), "state": snap})
                 return
             apply_ui_action(payload)
-            self._send_json(200, build_ui_snapshot())
+            snap = build_ui_snapshot()
+            broadcast_web_state()
+            self._send_json(200, snap)
 
     try:
         httpd = ThreadingHTTPServer((host, port), PanelHandler)
@@ -1902,6 +2306,15 @@ def start_web_server():
     elif certfile or keyfile:
         sys.stderr.write("Web cert/key not found, serving HTTP instead.\n")
 
+    def ws_broadcaster_loop():
+        while True:
+            time.sleep(0.5)
+            with WEB_CLIENTS_LOCK:
+                has_clients = bool(WEB_CLIENTS)
+            if has_clients and not IS_PAUSED:
+                broadcast_web_state()
+
+    threading.Thread(target=ws_broadcaster_loop, daemon=True).start()
     sys.stderr.write(f"Web panel listening on {scheme}://{host}:{port}{base_path}\n")
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
@@ -1955,7 +2368,7 @@ def draw_main_interface(stdscr):
     if VIEW_MODE == "all" and not IN_GEO_VIEW:
         cols.insert(0, "srv")
 
-    visible_conns = conns[scroll_off: scroll_off + max_visible_rows]
+    visible_conns = conns[scroll_off : scroll_off + max_visible_rows]
     table_data = []
     for i, c in enumerate(visible_conns):
         meta = c.get("metadata", {})
@@ -2401,7 +2814,7 @@ def draw_ui(stdscr):
                     host_val = meta.get("host") or "-"
                     set_status_msg(f"Copied {host_val}" if copy_to_clipboard(host_val) else "Clipboard failed")
 
-            elif key == ord('\t'):
+            elif key == ord("\t"):
                 if VIEW_MODE == "all":
                     VIEW_MODE = 0 if SERVERS else "all"
                 elif isinstance(VIEW_MODE, int) and VIEW_MODE + 1 < len(SERVERS):
